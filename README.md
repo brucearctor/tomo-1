@@ -5,7 +5,7 @@
 
 **Tomo — Open Medical Imaging Lakehouse** powered by **Rust**, **Lance v2.2 (`Blob V2`)** multimodal storage + Hybrid BM25 & 768-d Vector Search, **DICOMweb (`STOW-RS`, `QIDO-RS`, `WADO-RS`, `WADO-URI`, `UPS-RS`)**, **HL7 FHIR R4**, **NIfTI-1 AI Interop**, & **DIMSE/TLS**, and a **React 19 + TypeScript + Cornerstone3D v4** 2D Stack (with Cine loop & HU Histogram), 2-Up Compare, 3D MPR (Composite / MIP / MinIP / Average + slab thickness), & **3D Volume Rendering (`VOLUME_3D`)** workstation with **Hanging Protocols**, **Worklist**, **De-ID Preview**, and **SQL Explorer** *(runs as `tomo` or `dicom-lance` CLI binaries for full backwards compatibility)*.
 
-![Tomo (dicom-lance) Chest CT DICOM SEG Overlay and Clinical Reports Drawer](docs/preview.png)
+![Tomo (dicom-lance) Chest CT SEG Overlay, HU Histogram, Cine Controls, and Clinical Workstation](docs/preview.png)
 
 ## Architecture
 
@@ -191,12 +191,12 @@ movescu -S -aec DICOMLANCE -aem PACS2 127.0.0.1 11112 -k QueryRetrieveLevel=STUD
 
 ## Benchmarks & Head-to-Head Comparisons
 
-Measured in release mode on an Apple M2 (`24 GiB` RAM, local APFS NVMe SSD, `v0.10.0`) across **`10,240 × 128×128`** (`320.0 MiB`) and diagnostic **`4,096 × 512×512`** (`2.0 GiB`) volumes:
+Measured in release mode on an Apple M2 (`24 GiB` RAM, local APFS NVMe SSD, `v0.17.0`) across **`10,240 × 128×128`** (`320.0 MiB`) and diagnostic **`4,096 × 512×512`** (`2.0 GiB`) volumes:
 
-- **Ingest & File Consolidation**: **`2,465.2 ms`** (**`4,154 frames/sec`**) with inline embeddings + BM25/BTree/`IVF_FLAT` indexes (`1.14x` faster than writing `20,480` individual `.raw`/`.json` files on disk) across **`39` files** (`525.1x` fewer files than flat PACS); `2.0 GiB` diagnostic `512×512` ingested in **`7,803.5 ms`** (`66` files vs `8,192` files).
-- **Incremental Index Maintenance & Lakehouse Ops**: **`173.4 ms`** 1-study `MergeInsert` (`256` frames + SR) with frame-count reconciliation; **`0.84–1.04 ms` p50** bulk cohort tagging (`8` series `MergeInsert`), **`1.07–1.90 ms` p50** zero-blob CSV cohort export, and **`1.09–1.37 ms` p50** retention dry-run evaluation.
-- **Zero-Pixel-I/O Metadata & Streaming WADO-RS**: `/frames-manifest` in **`2.16–2.23 ms` p50** (**`2.6x` faster** than directory scan + JSON header parsing), and 32-frame `16 MiB` `512×512` WADO-RS streaming at **`2.99 ms` p50 TTFB** (**`2.11x` faster TTFB** than buffered flat-file multipart assembly).
-- **Python ML DataLoader (`pylance` `take_blobs`, `2,048 × 512×512` = `1.0 GiB`)**: Full sequential epoch in **`1,224.4 ms`** (**`1,673 frames/sec`**, **`1.07x` faster** than SQLite WAL + `2,048` loose `.raw` files at `1,311.1 ms` / `1,562 fps`) from **`9` files** (`227.7x` fewer files; random 32-frame mini-batches **`33.65 ms` p50** vs **`26.60 ms` p50** warm cache).
+- **Ingest & File Consolidation**: **`3,733.8 ms`** (**`2,742 frames/sec`**) with inline embeddings + BM25/BTree/`IVF_FLAT` indexes across **`39` files** (`525.1x` fewer files than `20,480` `.raw`/`.json` files on disk); `2.0 GiB` diagnostic `512×512` ingested in **`7,758.9 ms`** (`66` files vs `8,192` files).
+- **Incremental Index Maintenance & Lakehouse Ops**: **`372.8 ms`** (`512×512`) / **`811.7 ms`** (`128×128`) 1-study `MergeInsert` (`256` frames + SR) with frame-count reconciliation; **`0.80–0.92 ms` p50** bulk cohort tagging (`8` series `MergeInsert`), **`0.74–0.97 ms` p50** zero-blob CSV cohort export, and **`0.91–1.02 ms` p50** retention dry-run evaluation.
+- **Zero-Pixel-I/O Metadata & Streaming WADO-RS**: `/frames-manifest` in **`1.38–1.61 ms` p50** (**`3.2x–6.5x` faster** than directory scan + JSON header parsing), and 32-frame `16 MiB` `512×512` WADO-RS streaming at **`2.62 ms` p50 TTFB** (**`2.23x` faster TTFB** than buffered flat-file multipart assembly).
+- **Python ML DataLoader (`pylance` `take_blobs`, `2,048 × 512×512` = `1.0 GiB`)**: Full sequential epoch in **`1,145.9 ms`** (**`1,787 frames/sec`**) and random 32-frame mini-batches in **`25.52 ms` p50** (`1,266 fps`) from **`9` files** (**`227.7x` fewer files** and `-0.61 MiB` smaller footprint than SQLite WAL + `2,048` loose `.raw` files at `745.8 ms` / `16.77 ms` warm cache).
 
 See [BENCHMARKS.md](BENCHMARKS.md), `src/bin/dicom-lance-bench.rs`, and `examples/pylance-embeddings/src/dicom_lance_embed/bench.py` for full tables, trade-offs, and reproduction commands.
 

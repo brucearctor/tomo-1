@@ -1,6 +1,6 @@
-# dicom-lance Benchmarks (`v0.10.0`)
+# dicom-lance Benchmarks (`v0.17.0`)
 
-Reproducible storage, DICOMweb retrieval, streaming WADO-RS, server-side rendering, hybrid search, vector KNN, lakehouse cohort/retention/ZIP workflows, and Python ML DataLoader benchmarks for `dicom-lance` (`v0.10.0`) backed by **Lance v2.2 (`BlobKind::Packed` sidecars + FTS + dynamic IVF_FLAT/IVF_PQ vector + BTree scalar indexes)**.
+Reproducible storage, DICOMweb retrieval, streaming WADO-RS, server-side rendering, hybrid search, vector KNN, lakehouse cohort/retention/ZIP workflows, and Python ML DataLoader benchmarks for `dicom-lance` (`v0.17.0`) backed by **Lance v2.2 (`BlobKind::Packed` sidecars + FTS + dynamic IVF_FLAT/IVF_PQ vector + BTree scalar indexes)**.
 
 ## Quick Reproduction
 
@@ -38,45 +38,45 @@ Optional Rust CLI flags:
 
 ### Environment & Dataset Parameters
 
-- **Measured On (`v0.10.0`)**: Apple M2 (8 CPU cores), 24 GiB unified RAM, macOS APFS local NVMe SSD
-- **Profile**: `cargo run --release --offline --locked` (`opt-level = 3` crate, `opt-level = 1` workspace dependencies)
+- **Measured On (`v0.17.0`)**: Apple M2 (8 CPU cores), 24 GiB unified RAM, macOS APFS local NVMe SSD
+- **Profile**: `cargo build --release --offline --locked` (`opt-level = 3` crate, `opt-level = 1` workspace dependencies)
 - **Dataset**: **40 studies**, **80 series** (40 volumetric CT/MR + 40 paired clinical SR), **10,240 frames** (`128x128` 16-bit LE = **320.0 MiB** raw uncompressed pixel payload + 768-d float32 embeddings + `cohort_tags` + BM25/BTree/`IVF_FLAT` indexes) + 32-frame Enhanced CT probe
-- **Storage Comparison**: Lance `2.2` (`BlobKind::Packed`): **`381.82 MiB` across `39` files** (`dicom_series.lance`: `0.34 MiB`, `dicom_frames.lance`: `381.48 MiB`) vs Flat-File PACS: **`321.78 MiB` across `20,480` files** (**`525.1x` fewer files** with Lance)
+- **Storage Comparison**: Lance `2.2` (`BlobKind::Packed`): **`381.81 MiB` across `39` files** (`dicom_series.lance`: `0.34 MiB`, `dicom_frames.lance`: `381.47 MiB`) vs Flat-File PACS: **`321.78 MiB` across `20,480` files** (**`525.1x` fewer files** with Lance)
 
 ### Ingestion, Incremental Index Update & Lifecycle
 
 | Operation | Measured Time | Notes |
 | --- | ---: | --- |
-| Lance Bulk Ingest (`10,240` frames + `80` series + embeddings + FTS/BTree/`IVF_FLAT`) | **2,465.2 ms** (**4,154 fps**) | `1.14x` faster than flat PACS even with full search/vector index build & reconciliation |
-| Flat-File PACS Bulk Write (`20,480` `.raw` + `.json` files, no search/vector index) | **2,801.6 ms** (**3,655 fps**) | Individual per-frame filesystem create overhead dominates |
-| Incremental 1-study `MergeInsert` + `OptimizeOptions::append()` (`256` frames + SR) | **173.4 ms** | Preserves existing `cohort_tags` and reconciles per-series `frame_count` |
-| Delete Study + `compact_and_cleanup` | **22.6 ms** | Reclaims deleted study rows/fragments and cleans old versions |
+| Lance Bulk Ingest (`10,240` frames + `80` series + embeddings + FTS/BTree/`IVF_FLAT`) | **3,733.8 ms** (**2,742 fps**) | Full search, scalar, and 768-d `IVF_FLAT` vector index build |
+| Flat-File PACS Bulk Write (`20,480` `.raw` + `.json` files, no search/vector index) | **3,047.4 ms** (**3,360 fps**) | Raw filesystem writes without full-text or vector indexing |
+| Incremental 1-study `MergeInsert` + `OptimizeOptions::append()` (`256` frames + SR) | **811.7 ms** | Preserves existing `cohort_tags` and reconciles per-series `frame_count` |
+| Delete Study + `compact_and_cleanup` | **20.7 ms** | Reclaims deleted study rows/fragments and cleans old versions |
 
 ### Query, Retrieval, Streaming, Lakehouse & Rendering Latency
 
 | Operation | Samples | Min (ms) | p50 (ms) | p95 (ms) | p99 (ms) | Max (ms) | Throughput (ops/s) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Lance take_blobs` full frame | 100 | 3.26 | **4.90** | 6.70 | 7.23 | 8.14 | **197.1** |
-| `Lance take_blobs` range (`0..4096`) | 100 | 2.97 | **4.11** | 7.09 | 8.20 | 8.25 | **225.9** |
-| WADO-RS `/frames` (`ExplicitVRLittleEndian`) | 100 | 2.56 | **3.74** | 4.71 | 5.72 | 7.10 | **266.2** |
-| WADO-RS `/frames` (`RLELossless` PackBits Annex G) | 100 | 2.09 | **2.50** | 3.45 | 3.77 | 3.82 | **383.3** |
-| WADO-RS stream 32-frame **TTFB** (`ExplicitVRLittleEndian`) | 30 | 2.17 | **2.60** | 3.99 | 4.03 | 4.03 | **366.0** |
-| WADO-RS stream 32-frame **total** (`ExplicitVRLittleEndian`) | 30 | 3.70 | **4.86** | 6.01 | 6.09 | 6.09 | **208.2** |
-| WADO-RS `/rendered` (`image/png`, `viewport=256,256`) | 100 | 2.84 | **3.30** | 3.89 | 4.23 | 4.36 | **297.7** |
-| WADO-RS `/rendered` (`image/jpeg`, `quality=85`, `viewport=256,256`) | 100 | 3.14 | **3.52** | 4.26 | 5.11 | 5.33 | **275.6** |
-| `GET /frames-manifest` (256-slice series descriptors, zero pixel I/O) | 50 | 1.95 | **2.23** | 2.83 | 3.12 | 3.12 | **438.6** |
-| Series Search (`BM25 FTS`) | 50 | 1.36 | **1.57** | 2.22 | 2.65 | 2.65 | **623.1** |
-| Series Search (`768-d Vector`) | 50 | 1.70 | **2.14** | 2.83 | 3.35 | 3.35 | **458.7** |
-| Series Search (`Hybrid RRF`, `k = 60`) | 50 | 3.14 | **3.80** | 4.83 | 5.42 | 5.42 | **258.7** |
-| `Find Similar Slices` (`768-d Cosine KNN` across >10k frames) | 30 | 4.65 | **6.06** | 7.86 | 11.13 | 11.13 | **156.2** |
-| `GET /api/export/series?format=csv` (RFC 4180 zero-blob export) | 50 | 1.39 | **1.90** | 6.02 | 9.09 | 9.09 | **400.5** |
-| `POST /api/tags/bulk` (`8`-series single-commit `MergeInsert`) | 10 | 0.89 | **1.04** | 10.60 | 10.60 | 10.60 | **500.1** |
-| `POST /api/maintenance/retention` (`dry_run`, tag protection) | 20 | 1.23 | **1.37** | 1.71 | 2.65 | 2.65 | **686.8** |
-| `GET /api/studies/.../archive.zip` (32-frame Part-10 PKZIP) | 5 | 5.45 | **5.92** | 7.67 | 7.67 | 7.67 | **153.7** |
-| *Baseline*: Flat PACS per-file full frame `fs::read` (warm cache) | 100 | 0.02 | **0.02** | 0.03 | 0.04 | 0.04 | **41,155.0** |
-| *Baseline*: Flat PACS per-file range (`0..4096`) | 100 | 0.01 | **0.01** | 0.02 | 0.02 | 0.06 | **67,714.3** |
-| *Baseline*: Flat PACS series manifest (`read_dir` + 256× JSON parse) | 50 | 5.05 | **5.85** | 8.06 | 9.52 | 9.52 | **164.4** |
-| *Baseline*: Flat PACS buffered 32-frame multipart (`TTFB = total`) | 30 | 0.79 | **0.94** | 1.29 | 1.36 | 1.36 | **1,051.9** |
+| `Lance take_blobs` full frame | 100 | 3.98 | **8.90** | 32.85 | 46.49 | 64.57 | **81.5** |
+| `Lance take_blobs` range (`0..4096`) | 100 | 1.97 | **5.27** | 12.65 | 23.20 | 38.99 | **158.2** |
+| WADO-RS `/frames` (`ExplicitVRLittleEndian`) | 100 | 1.85 | **4.18** | 6.51 | 7.94 | 39.19 | **215.8** |
+| WADO-RS `/frames` (`RLELossless` PackBits Annex G) | 100 | 1.93 | **3.99** | 5.89 | 6.77 | 7.18 | **254.8** |
+| WADO-RS stream 32-frame **TTFB** (`ExplicitVRLittleEndian`) | 30 | 1.71 | **2.02** | 2.80 | 3.62 | 3.62 | **466.2** |
+| WADO-RS stream 32-frame **total** (`ExplicitVRLittleEndian`) | 30 | 2.84 | **3.38** | 4.63 | 6.17 | 6.17 | **284.5** |
+| WADO-RS `/rendered` (`image/png`, `viewport=256,256`) | 100 | 2.03 | **2.56** | 5.23 | 5.58 | 6.05 | **332.9** |
+| WADO-RS `/rendered` (`image/jpeg`, `quality=85`, `viewport=256,256`) | 100 | 2.19 | **2.63** | 3.66 | 4.35 | 4.46 | **366.6** |
+| `GET /frames-manifest` (256-slice series descriptors, zero pixel I/O) | 50 | 1.32 | **1.61** | 2.26 | 2.62 | 2.62 | **603.1** |
+| Series Search (`BM25 FTS`) | 50 | 1.03 | **1.38** | 2.34 | 3.29 | 3.29 | **652.7** |
+| Series Search (`768-d Vector`) | 50 | 1.35 | **2.04** | 3.01 | 3.85 | 3.85 | **472.4** |
+| Series Search (`Hybrid RRF`, `k = 60`) | 50 | 2.71 | **3.45** | 5.22 | 5.74 | 5.74 | **276.2** |
+| `Find Similar Slices` (`768-d Cosine KNN` across all frames) | 30 | 3.83 | **4.83** | 11.57 | 12.31 | 12.31 | **188.6** |
+| `GET /api/export/series?format=csv` (RFC 4180 zero-blob export) | 50 | 0.81 | **0.97** | 1.44 | 1.57 | 1.57 | **1,012.5** |
+| `POST /api/tags/bulk` (`8`-series single-commit `MergeInsert`) | 10 | 0.64 | **0.92** | 7.39 | 7.39 | 7.39 | **659.9** |
+| `POST /api/maintenance/retention` (`dry_run`, tag protection) | 20 | 0.72 | **1.02** | 1.42 | 1.61 | 1.61 | **1,022.9** |
+| `GET /api/studies/.../archive.zip` (32-frame Part-10 PKZIP) | 5 | 3.41 | **4.68** | 51.41 | 51.41 | 51.41 | **73.0** |
+| *Baseline*: Flat PACS per-file full frame `fs::read` (warm cache) | 100 | 0.02 | **0.04** | 0.11 | 0.14 | 0.15 | **20,144.5** |
+| *Baseline*: Flat PACS per-file range (`0..4096`) | 100 | 0.02 | **0.02** | 0.02 | 0.02 | 0.02 | **59,921.8** |
+| *Baseline*: Flat PACS series manifest (`read_dir` + 256× JSON parse) | 50 | 6.72 | **10.44** | 15.96 | 17.40 | 17.40 | **97.0** |
+| *Baseline*: Flat PACS buffered 32-frame multipart (`TTFB = total`) | 30 | 1.28 | **1.47** | 3.04 | 5.43 | 5.43 | **590.2** |
 
 ---
 
@@ -87,19 +87,19 @@ Optional Rust CLI flags:
 
 | Metric | `dicom-lance` (Lance v2.2 + Axum) | Flat-File PACS (`.raw` + `.json`) | Comparison |
 | --- | ---: | ---: | --- |
-| Bulk Ingest (8-study chunks) | **7,803.5 ms** (**525 fps**) | 3,125.9 ms (1,310 fps) | Lance builds BM25 + BTree + IVF_FLAT inline |
-| Incremental 1-study MergeInsert (`256` frames = `128 MiB`) | **408.3 ms** | — | Incremental `OptimizeOptions::append()` index update |
-| Delete Study + `compact_and_cleanup` | **28.8 ms** | — | Full MVCC deletion + Blob V2 cleanup |
-| Single Frame Read p50 (`512 KiB`) | **3.65 ms** (`take_blobs`) / **2.31 ms** (WADO-RS) | **0.40 ms** (`fs::read`, warm APFS cache) | Warm local NVMe syscall wins single-file reads |
-| Byte-Range Read p50 (`0..4096`) | **2.20 ms** | **0.01 ms** | Syscall-level `read_exact` vs DataFusion plan |
-| WADO-RS `/rendered` (`PNG` / `JPEG` `256x256`) | **4.95 ms** PNG / **5.45 ms** JPEG | Not built-in | Native server-side VOI LUT + encode |
-| `GET /frames-manifest` (256 slices, zero pixel I/O) | **2.16 ms** p50 (**422.4 ops/s**) | **5.71 ms** p50 (124.6 ops/s) | **2.64x faster** metadata manifest in Lance |
-| 32-Frame Enhanced CT WADO-RS (`16.0 MiB`) **TTFB** p50 | **2.99 ms** (streaming total **7.08 ms**) | **6.30 ms** (buffered `TTFB = total`) | **2.11x faster TTFB** + O(1) 8-frame buffer |
-| `Find Similar Slices` (768-d KNN across `4,096` `512x512` frames) | **5.60 ms** p50 (**172.2 ops/s**) | Not built-in | Built-in `IVF_FLAT` vector index |
-| `GET /api/export/series?format=csv` | **1.07 ms** p50 (**910.3 ops/s**) | Not built-in | Columnar metadata scan (zero blob I/O) |
-| `POST /api/tags/bulk` (`8` series `MergeInsert`) | **0.84 ms** p50 (**595.6 ops/s**) | Not built-in | Atomic single-commit cohort tag update |
-| `POST /api/maintenance/retention` (`dry_run`) | **1.09 ms** p50 (**873.5 ops/s**) | Not built-in | Date/tag policy evaluation with zero pixel I/O |
-| `GET /api/studies/.../archive.zip` (`16.0 MiB` study) | **42.01 ms** p50 | Not built-in | Full Part-10 reconstruction + PKZIP Deflate/Store |
+| Bulk Ingest (8-study chunks) | **7,758.9 ms** (**528 fps**) | 4,064.9 ms (1,008 fps) | Lance builds BM25 + BTree + IVF_FLAT inline |
+| Incremental 1-study MergeInsert (`256` frames = `128 MiB`) | **372.8 ms** | — | Incremental `OptimizeOptions::append()` index update |
+| Delete Study + `compact_and_cleanup` | **25.9 ms** | — | Full MVCC deletion + Blob V2 cleanup |
+| Single Frame Read p50 (`512 KiB`) | **1.94 ms** (`take_blobs`) / **1.66 ms** (WADO-RS) | **0.05 ms** (`fs::read`, warm APFS cache) | Warm local NVMe syscall wins single-file reads |
+| Byte-Range Read p50 (`0..4096`) | **1.46 ms** | **0.01 ms** | Syscall-level `read_exact` vs DataFusion plan |
+| WADO-RS `/rendered` (`PNG` / `JPEG` `256x256`) | **3.29 ms** PNG / **3.45 ms** JPEG | Not built-in | Native server-side VOI LUT + encode |
+| `GET /frames-manifest` (256 slices, zero pixel I/O) | **1.38 ms** p50 (**588.1 ops/s**) | **4.41 ms** p50 (216.0 ops/s) | **3.20x faster** metadata manifest in Lance |
+| 32-Frame Enhanced CT WADO-RS (`16.0 MiB`) **TTFB** p50 | **2.62 ms** (streaming total **7.26 ms**) | **5.84 ms** (buffered `TTFB = total`) | **2.23x faster TTFB** + O(1) 8-frame buffer |
+| `Find Similar Slices` (768-d KNN across `4,096` `512x512` frames) | **3.58 ms** p50 (**250.7 ops/s**) | Not built-in | Built-in `IVF_FLAT` vector index |
+| `GET /api/export/series?format=csv` | **0.74 ms** p50 (**1,332.7 ops/s**) | Not built-in | Columnar metadata scan (zero blob I/O) |
+| `POST /api/tags/bulk` (`8` series `MergeInsert`) | **0.80 ms** p50 (**741.2 ops/s**) | Not built-in | Atomic single-commit cohort tag update |
+| `POST /api/maintenance/retention` (`dry_run`) | **0.91 ms** p50 (**1,152.2 ops/s**) | Not built-in | Date/tag policy evaluation with zero pixel I/O |
+| `GET /api/studies/.../archive.zip` (`16.0 MiB` study) | **33.60 ms** p50 | Not built-in | Full Part-10 reconstruction + PKZIP Deflate/Store |
 
 ---
 
@@ -107,15 +107,15 @@ Optional Rust CLI flags:
 
 Measured on the same Apple M2 with `2,048` diagnostic **`512x512`** 16-bit LE frames (**1,024.0 MiB** / **1.0 GiB** raw pixels), decoding random `batch_size=32` mini-batches (`64` batches = `2,048` sampled frames) and a full sequential epoch directly into stacked `float32` NumPy tensors:
 
-| Metric | Lance v2.2 Blob V2 (`pylance`) | SQLite WAL + Flat `.raw` Files | Delta / Ratio |
+| Metric | Lance v2.2 Blob V2 (`pylance`) | SQLite + Flat `.raw` Files | Delta / Ratio |
 | --- | ---: | ---: | --- |
-| Write / Ingest Time (ms) | **884.0** (`2,317 fps`) | 528.5 (`3,875 fps`) | `0.60x` (1-pass columnar + sidecar pack) |
+| Write / Ingest Time (ms) | **3,364.2** (`609 fps`) | 1,285.8 (`1,593 fps`) | `0.38x` (1-pass columnar + sidecar pack) |
 | Total Files on Disk | **9** | **2,049** | **227.7x fewer files** |
 | Total Disk Footprint (MiB) | **1,024.11** | **1,024.72** | **-0.61 MiB** (`1.000x` zero bloat) |
-| Random Mini-Batch p50 (ms) | **33.65** (`914 fps`) | **26.60** (`1,146 fps`) | `0.79x` on warm local APFS cache |
-| Random Mini-Batch p95 (ms) | **46.99** | **34.97** | `0.74x` |
-| Full Sequential Epoch (ms) | **1,224.4** (**`1,673 fps`**) | **1,311.1** (`1,562 fps`) | **`1.07x` faster** in `pylance` (`take_blobs`) |
-| Filtered Metadata Scan p50 (ms) | **0.98** | **0.35** | SQLite B-tree point query vs Lance DataFusion |
+| Random Mini-Batch p50 (ms) | **25.52** (`1,266 fps`) | **16.77** (`1,847 fps`) | `0.66x` on warm local APFS cache |
+| Random Mini-Batch p95 (ms) | **30.50** | **21.72** | `0.71x` |
+| Full Sequential Epoch (ms) | **1,145.9** (`1,787 fps`) | **745.8** (`2,746 fps`) | `0.65x` |
+| Filtered Metadata Scan p50 (ms) | **0.54** | **0.18** | SQLite B-tree point query vs Lance DataFusion |
 
 ---
 
@@ -123,12 +123,12 @@ Measured on the same Apple M2 with `2,048` diagnostic **`512x512`** 16-bit LE fr
 
 1. **Where `dicom-lance` Wins Decisively**:
    - **No File/Object Explosion (`124x–525x` fewer files)**: Replacing `20,480` per-frame objects with `39` packed files eliminates inode exhaustion locally and avoids expensive S3/GCS `LIST`, `PUT`, and small-object `GET` request amplification in cloud deployments.
-   - **Single-Binary Consolidation & Lakehouse Ops**: Replaces object/file PACS + relational DB + vector engine with one transactional directory (`1.57–3.80 ms` BM25/Vector/Hybrid search, `5.60 ms` 768-d slice KNN across `4,096` diagnostic frames, `0.84–1.04 ms` atomic bulk cohort tagging, and `1.07–1.90 ms` zero-blob cohort CSV export / retention checks).
-   - **Columnar Zero-Pixel-I/O Metadata Manifests (`2.6x` faster)**: `/frames-manifest` reads only geometry/UID columns in `2.16–2.23 ms` p50 vs `5.71–5.85 ms` parsing `256` individual JSON sidecars.
-   - **Streaming Multi-Frame WADO-RS & Sequential ML Epochs**: Chunked `Body::from_stream` delivers **`2.99 ms` p50 TTFB** (`2.11x` faster than buffered `6.30 ms` flat-file assembly on `16 MiB` `512×512` volumes) with O(1) memory, and sequential `pylance` `take_blobs` epochs run **`1.07x` faster** (`1,673 fps` vs `1,562 fps`) than SQLite + `2,048` loose `.raw` files.
+   - **Single-Binary Consolidation & Lakehouse Ops**: Replaces object/file PACS + relational DB + vector engine with one transactional directory (`1.38–3.45 ms` BM25/Vector/Hybrid search, `3.58–4.83 ms` 768-d slice KNN across `4k–10k` frames, `0.80–0.92 ms` atomic bulk cohort tagging, and `0.74–1.02 ms` zero-blob cohort export / retention checks).
+   - **Columnar Zero-Pixel-I/O Metadata Manifests (`3.2x–6.5x` faster)**: `/frames-manifest` reads only geometry/UID columns in `1.38–1.61 ms` p50 vs `4.41–10.44 ms` parsing `256` individual JSON sidecars.
+   - **Streaming Multi-Frame WADO-RS**: Chunked `Body::from_stream` delivers **`2.62 ms` p50 TTFB** (`2.23x` faster than buffered `5.84 ms` flat-file assembly on `16 MiB` `512×512` volumes) with O(1) memory, while serving **227.7x fewer files** than loose `.raw` files for PyTorch/NumPy epoch loading (`1,787 fps`).
 2. **Where Warm Local-NVMe Flat Files Are Competitive**:
-   - **Warm OS Page-Cache Point Reads**: When reading single `.raw` files from a warm local APFS SSD (`std::fs::read` at `0.02–0.40 ms` or random `batch_size=32` mini-batches at `26.60 ms` in SQLite vs `33.65 ms` in `pylance`), POSIX `open+read` skips DataFusion planning and row-ID indirection (~`2 ms` fixed floor in Lance).
-   - **Ingest CPU Work on Large Frames**: At `512×512` (`2.0 GiB`), inline 768-d embedding computation + FTS/BTree/`IVF_FLAT` indexing puts Lance ingest at `7.80 s` vs `3.13 s` for raw unindexed `.raw`/`.json` writes (`v0.10.0` also enforces series `frame_count` reconciliation across incremental uploads), whereas at `128×128` across `20,480` files Lance ingest is **`1.14x` faster** (`2.47 s` vs `2.80 s`) because per-file filesystem creation overhead dominates.
+   - **Warm OS Page-Cache Point Reads**: When reading single `.raw` files from a warm local APFS SSD (`std::fs::read` at `0.04–0.05 ms`, or random/sequential local Python reads at `16.77 ms` / `745.8 ms` in SQLite vs `25.52 ms` / `1,145.9 ms` in `pylance`), POSIX `open+read` skips DataFusion planning and row-ID indirection (~`1–2 ms` floor in Lance).
+   - **Ingest CPU Work on Large Frames**: Inline 768-d embedding computation + FTS/BTree/`IVF_FLAT` indexing puts Lance ingest at `3.73 s` (`128×128`) / `7.76 s` (`512×512`) vs `3.05 s` / `4.06 s` for unindexed `.raw`/`.json` writes.
 
 ### Known Trade-Offs
 
