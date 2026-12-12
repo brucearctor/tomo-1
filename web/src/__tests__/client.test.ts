@@ -18,6 +18,7 @@ import {
   createSeriesPresentationState,
   createWebhookTarget,
   deleteSeries,
+  deleteSavedSqlQuery,
   deleteStudy,
   deleteWebhookTarget,
   downloadCohortExport,
@@ -30,6 +31,7 @@ import {
   fetchInstanceWadoMetadata,
   fetchJob,
   fetchJobs,
+  fetchSavedSqlQueries,
   fetchSeriesPresentationStates,
   fetchWebhooks,
   type FrameDescriptor,
@@ -44,6 +46,7 @@ import {
   runLakehouseSql,
   runRetentionPolicy,
   runSeriesInference,
+  saveSqlQuery,
   searchByImage,
   type SegmentationMetadata,
   setAuthToken,
@@ -55,6 +58,7 @@ import {
   uploadDicomFiles,
 } from '../api/client';
 import { clampCineFps, nextCineSliceIndex } from '../cornerstone/cine';
+import { computeCohortAnalytics } from '../cornerstone/cohortCharts';
 import { computeIntensityHistogram, windowRangeFraction } from '../cornerstone/histogram';
 import {
   buildSqlCsvContent,
@@ -1760,6 +1764,143 @@ describe('DICOM Lance API helpers', () => {
     const listed = await fetchFhirTasks({ status: 'requested' });
     expect(listed).toHaveLength(1);
     expect(listed[0].id).toBe('2.25.555');
+  });
+
+  it('builds Arrow IPC cohort URLs, manages saved SQL queries, and computes cohort analytics', async () => {
+    const arrowUrl = buildCohortExportUrl({ scope: 'series', format: 'arrow', modality: 'CT' });
+    expect(arrowUrl).toBe('/api/export/series?format=arrow&modality=CT');
+
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: 'sql_1_1',
+            name: 'Modality Summary',
+            description: '',
+            sql: 'SELECT modality, COUNT(*) FROM dicom_series GROUP BY modality',
+            created_at_unix_secs: 100,
+            updated_at_unix_secs: 100,
+          }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            queries: [
+              {
+                id: 'sql_1_1',
+                name: 'Modality Summary',
+                description: '',
+                sql: 'SELECT modality, COUNT(*) FROM dicom_series GROUP BY modality',
+                created_at_unix_secs: 100,
+                updated_at_unix_secs: 100,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ deleted: { id: 'sql_1_1' } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const saved = await saveSqlQuery({
+      name: 'Modality Summary',
+      sql: 'SELECT modality, COUNT(*) FROM dicom_series GROUP BY modality',
+    });
+    expect(saved.id).toBe('sql_1_1');
+
+    const listed = await fetchSavedSqlQueries();
+    expect(listed).toHaveLength(1);
+    expect(listed[0].name).toBe('Modality Summary');
+
+    await deleteSavedSqlQuery('sql_1_1');
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/api/sql/saved/sql_1_1',
+      expect.objectContaining({ method: 'DELETE' }),
+    );
+
+    const analytics = computeCohortAnalytics([
+      {
+        study_instance_uid: '1.2.3',
+        patient_id: 'PAT-1',
+        patient_name: 'Doe^Jane',
+        accession_number: 'ACC-1',
+        study_date: '20261201',
+        study_description: 'CT Chest',
+        modalities: ['CT', 'SEG'],
+        max_score: null,
+        series: [
+          {
+            study_instance_uid: '1.2.3',
+            series_instance_uid: '1.2.3.1',
+            patient_id: 'PAT-1',
+            patient_name: 'Doe^Jane',
+            accession_number: 'ACC-1',
+            study_date: '20261201',
+            study_description: 'CT Chest',
+            modality: 'CT',
+            body_part_examined: 'CHEST',
+            series_number: 1,
+            series_description: 'Axial Lung',
+            instance_count: 64,
+            frame_count: 64,
+            rows: 192,
+            columns: 192,
+            spacing_x_mm: 1.0,
+            spacing_y_mm: 1.0,
+            spacing_z_mm: 2.5,
+            window_center_default: -600,
+            window_width_default: 1500,
+            is_volumetric: true,
+            sr_text: '',
+            cohort_tags: ['baseline'],
+            thumbnail_url: null,
+            score: null,
+          },
+          {
+            study_instance_uid: '1.2.3',
+            series_instance_uid: '1.2.3.2',
+            patient_id: 'PAT-1',
+            patient_name: 'Doe^Jane',
+            accession_number: 'ACC-1',
+            study_date: '20261201',
+            study_description: 'CT Chest',
+            modality: 'SEG',
+            body_part_examined: 'CHEST',
+            series_number: 2,
+            series_description: 'Nodule SEG',
+            instance_count: 1,
+            frame_count: 4,
+            rows: 192,
+            columns: 192,
+            spacing_x_mm: 1.0,
+            spacing_y_mm: 1.0,
+            spacing_z_mm: 2.5,
+            window_center_default: 128,
+            window_width_default: 255,
+            is_volumetric: false,
+            sr_text: '',
+            cohort_tags: [],
+            thumbnail_url: null,
+            score: null,
+          },
+        ],
+      },
+    ]);
+    expect(analytics.totalStudies).toBe(1);
+    expect(analytics.totalSeries).toBe(2);
+    expect(analytics.totalFrames).toBe(68);
+    expect(analytics.volumetricSeries).toBe(1);
+    expect(analytics.modalities[0].label).toBe('CT');
+    expect(analytics.bodyParts[0].label).toBe('CHEST');
+    expect(analytics.years[0].label).toBe('2026');
   });
 
   afterEach(() => {

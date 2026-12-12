@@ -97,6 +97,200 @@ pub enum SqlQueryError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedSqlQuery {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub sql: String,
+    pub created_at_unix_secs: u64,
+    pub updated_at_unix_secs: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateSavedSqlRequest {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub sql: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SavedSqlError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{0}")]
+    NotFound(String),
+    #[error("{0}")]
+    Conflict(String),
+}
+
+const MAX_SAVED_SQL_QUERIES: usize = 100;
+static NEXT_SAVED_SQL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn saved_sql_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[derive(Debug)]
+pub struct SavedSqlStore {
+    items: std::sync::RwLock<std::collections::BTreeMap<String, SavedSqlQuery>>,
+    persist_path: Option<std::path::PathBuf>,
+}
+
+impl SavedSqlStore {
+    pub fn noop() -> Self {
+        Self::new(None).expect("in-memory SavedSqlStore never fails initialization")
+    }
+
+    pub fn new(persist_path: Option<std::path::PathBuf>) -> Result<Self, SavedSqlError> {
+        let mut initial = std::collections::BTreeMap::new();
+        if let Some(path) = persist_path.as_deref() {
+            if path.exists() {
+                let raw = std::fs::read_to_string(path).map_err(|e| {
+                    SavedSqlError::Invalid(format!(
+                        "failed reading persisted saved SQL queries {}: {e}",
+                        path.display()
+                    ))
+                })?;
+                if !raw.trim().is_empty() {
+                    let loaded: Vec<SavedSqlQuery> = serde_json::from_str(&raw).map_err(|e| {
+                        SavedSqlError::Invalid(format!(
+                            "invalid JSON in saved SQL queries {}: {e}",
+                            path.display()
+                        ))
+                    })?;
+                    for item in loaded {
+                        initial.insert(item.id.clone(), item);
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            items: std::sync::RwLock::new(initial),
+            persist_path,
+        })
+    }
+
+    fn persist_locked(
+        &self,
+        map: &std::collections::BTreeMap<String, SavedSqlQuery>,
+    ) -> Result<(), SavedSqlError> {
+        let Some(path) = self.persist_path.as_deref() else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    SavedSqlError::Invalid(format!(
+                        "failed creating saved SQL directory {}: {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+        }
+        let ordered: Vec<&SavedSqlQuery> = map.values().collect();
+        let json_bytes = serde_json::to_vec_pretty(&ordered).map_err(|e| {
+            SavedSqlError::Invalid(format!("failed serializing saved SQL queries: {e}"))
+        })?;
+        let tmp_path = path.with_extension("json.tmp");
+        std::fs::write(&tmp_path, json_bytes).map_err(|e| {
+            SavedSqlError::Invalid(format!(
+                "failed writing temp saved SQL file {}: {e}",
+                tmp_path.display()
+            ))
+        })?;
+        std::fs::rename(&tmp_path, path).map_err(|e| {
+            SavedSqlError::Invalid(format!(
+                "failed persisting saved SQL file {}: {e}",
+                path.display()
+            ))
+        })?;
+        Ok(())
+    }
+
+    pub fn list(&self) -> Vec<SavedSqlQuery> {
+        let Ok(guard) = self.items.read() else {
+            return Vec::new();
+        };
+        let mut out: Vec<SavedSqlQuery> = guard.values().cloned().collect();
+        out.sort_by(|a, b| {
+            b.updated_at_unix_secs
+                .cmp(&a.updated_at_unix_secs)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        out
+    }
+
+    pub fn create(&self, req: CreateSavedSqlRequest) -> Result<SavedSqlQuery, SavedSqlError> {
+        let name = req.name.trim();
+        if name.is_empty() {
+            return Err(SavedSqlError::Invalid(
+                "saved SQL query name must not be empty".to_string(),
+            ));
+        }
+        if name.chars().count() > 80 {
+            return Err(SavedSqlError::Invalid(
+                "saved SQL query name exceeds 80 characters".to_string(),
+            ));
+        }
+        let description = req
+            .description
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        if description.chars().count() > 240 {
+            return Err(SavedSqlError::Invalid(
+                "saved SQL query description exceeds 240 characters".to_string(),
+            ));
+        }
+        let clean_sql =
+            validate_readonly_sql(&req.sql).map_err(|e| SavedSqlError::Invalid(e.to_string()))?;
+
+        let now = saved_sql_now_secs();
+        let seq = NEXT_SAVED_SQL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id = format!("sql_{now}_{seq}");
+        let entry = SavedSqlQuery {
+            id: id.clone(),
+            name: name.to_string(),
+            description,
+            sql: clean_sql,
+            created_at_unix_secs: now,
+            updated_at_unix_secs: now,
+        };
+
+        let mut guard = self
+            .items
+            .write()
+            .map_err(|_| SavedSqlError::Invalid("saved SQL store lock poisoned".to_string()))?;
+        if guard.len() >= MAX_SAVED_SQL_QUERIES {
+            return Err(SavedSqlError::Conflict(format!(
+                "maximum saved SQL queries limit ({MAX_SAVED_SQL_QUERIES}) reached"
+            )));
+        }
+        guard.insert(id, entry.clone());
+        self.persist_locked(&guard)?;
+        Ok(entry)
+    }
+
+    pub fn delete(&self, id: &str) -> Result<SavedSqlQuery, SavedSqlError> {
+        let key = id.trim();
+        let mut guard = self
+            .items
+            .write()
+            .map_err(|_| SavedSqlError::Invalid("saved SQL store lock poisoned".to_string()))?;
+        let removed = guard
+            .remove(key)
+            .ok_or_else(|| SavedSqlError::NotFound(format!("saved SQL query not found: {key}")))?;
+        self.persist_locked(&guard)?;
+        Ok(removed)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SqlQueryColumn {
     pub name: String,
     pub data_type: String,
@@ -819,5 +1013,51 @@ mod tests {
         };
         let csv = format_sql_result_csv(&res);
         assert_eq!(csv, "modality,desc\nCT,\"Chest, \"\"High\"\" Res\"\n");
+    }
+
+    #[test]
+    fn saved_sql_store_persists_validates_and_deletes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("saved_sql_queries.json");
+        let store = SavedSqlStore::new(Some(path.clone())).unwrap();
+
+        assert!(store
+            .create(CreateSavedSqlRequest {
+                name: "   ".to_string(),
+                description: None,
+                sql: "SELECT 1".to_string(),
+            })
+            .is_err());
+        assert!(store
+            .create(CreateSavedSqlRequest {
+                name: "Bad Drop".to_string(),
+                description: None,
+                sql: "DROP TABLE dicom_series".to_string(),
+            })
+            .is_err());
+
+        let saved = store
+            .create(CreateSavedSqlRequest {
+                name: "Modality Counts".to_string(),
+                description: Some("Group series by modality".to_string()),
+                sql: "SELECT modality, COUNT(*) FROM dicom_series GROUP BY modality;".to_string(),
+            })
+            .unwrap();
+        assert_eq!(
+            saved.sql,
+            "SELECT modality, COUNT(*) FROM dicom_series GROUP BY modality"
+        );
+        assert_eq!(store.list().len(), 1);
+
+        let reloaded = SavedSqlStore::new(Some(path.clone())).unwrap();
+        let listed = reloaded.list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, saved.id);
+        assert_eq!(listed[0].name, "Modality Counts");
+
+        reloaded.delete(&saved.id).unwrap();
+        assert!(reloaded.list().is_empty());
+        let reloaded_after_del = SavedSqlStore::new(Some(path)).unwrap();
+        assert!(reloaded_after_del.list().is_empty());
     }
 }

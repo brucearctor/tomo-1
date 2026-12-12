@@ -3923,3 +3923,72 @@ fn pbt_gsps_fhir_task_and_jpeg_transcode_invariants(tc: TestCase) {
     assert!(jpg.windows(2).any(|w| w == [0xFF, 0xD9]));
     assert_eq!(jpg.len() % 2, 0);
 }
+
+#[hegel::test(test_cases = 20)]
+fn pbt_arrow_ipc_cohort_export_and_saved_sql_invariants(tc: TestCase) {
+    use std::io::Cursor;
+
+    use arrow_array::cast::AsArray;
+    use dicom_lance::export::format_series_cohort_arrow_ipc;
+    use dicom_lance::sql::{CreateSavedSqlRequest, SavedSqlStore};
+
+    let n = tc.draw(gs::integers::<usize>().min_value(1).max_value(10));
+    let mut rows = Vec::with_capacity(n);
+    for idx in 0..n {
+        let mod_pick = tc.draw(gs::integers::<usize>().min_value(0).max_value(2));
+        let modality = ["CT", "MR", "SEG"][mod_pick].to_string();
+        let fc = tc.draw(gs::integers::<i32>().min_value(1).max_value(64));
+        rows.push(SeriesSummary {
+            study_instance_uid: format!("1.2.826.0.1.990.{idx}"),
+            series_instance_uid: format!("1.2.826.0.1.990.{idx}.1"),
+            patient_id: format!("PAT-{idx:03}"),
+            patient_name: "Arrow^PBT".to_string(),
+            accession_number: format!("ACC-{idx}"),
+            study_date: "20261212".to_string(),
+            study_description: "Arrow Cohort".to_string(),
+            modality,
+            body_part_examined: "CHEST".to_string(),
+            series_number: (idx + 1) as i32,
+            series_description: format!("Series {idx}"),
+            instance_count: fc,
+            frame_count: fc,
+            rows: 32,
+            columns: 32,
+            spacing_x_mm: 1.0,
+            spacing_y_mm: 1.0,
+            spacing_z_mm: 2.0,
+            window_center_default: -600.0,
+            window_width_default: 1500.0,
+            is_volumetric: fc >= 3,
+            sr_text: String::new(),
+            cohort_tags: vec!["pbt".to_string()],
+            thumbnail_url: None,
+            score: None,
+        });
+    }
+
+    let bytes = format_series_cohort_arrow_ipc(&rows).unwrap();
+    assert!(bytes.starts_with(b"ARROW1"));
+    let reader = arrow_ipc::reader::FileReader::try_new(Cursor::new(bytes), None).unwrap();
+    let batches: Vec<arrow_array::RecordBatch> = reader.collect::<Result<Vec<_>, _>>().unwrap();
+    let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(total_rows, n);
+    let mod_col = batches[0]["modality"].as_string::<i32>();
+    assert_eq!(mod_col.value(0), rows[0].modality);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("saved_sql.json");
+    let store = SavedSqlStore::new(Some(path.clone())).unwrap();
+    let lim = tc.draw(gs::integers::<usize>().min_value(1).max_value(50));
+    let q = store
+        .create(CreateSavedSqlRequest {
+            name: format!("Top {lim} series"),
+            description: None,
+            sql: format!("SELECT study_instance_uid, modality FROM dicom_series LIMIT {lim}"),
+        })
+        .unwrap();
+    let reloaded = SavedSqlStore::new(Some(path)).unwrap();
+    assert!(reloaded.list().iter().any(|s| s.id == q.id));
+    reloaded.delete(&q.id).unwrap();
+    assert!(reloaded.list().is_empty());
+}

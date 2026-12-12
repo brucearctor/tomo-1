@@ -20,6 +20,7 @@ import {
   type DeidPreviewReport,
   type DeidProfile,
   deleteSeries,
+  deleteSavedSqlQuery,
   deleteStudy,
   deleteWebhookTarget,
   deleteWorkitem,
@@ -31,6 +32,7 @@ import {
   fetchDatasetVersions,
   fetchInferenceModels,
   fetchJobs,
+  fetchSavedSqlQueries,
   fetchStats,
   fetchWebhooks,
   fetchWorkitems,
@@ -48,6 +50,8 @@ import {
   runLakehouseSql,
   runRetentionPolicy,
   runSeriesInference,
+  type SavedSqlQuery,
+  saveSqlQuery,
   searchByImage,
   type SearchFacetFilters,
   type SearchMode,
@@ -76,6 +80,7 @@ import {
   formatSqlCellValue,
   SQL_LAKEHOUSE_PRESETS,
 } from './api/sqlPresets';
+import { computeCohortAnalytics } from './cornerstone/cohortCharts';
 import { DicomWorkspace } from './cornerstone/DicomWorkspace';
 import { purgeCornerstoneMemory } from './cornerstone/init';
 import { isEditableEventTarget, WORKSTATION_SHORTCUTS } from './cornerstone/workstationShortcuts';
@@ -279,6 +284,11 @@ export function App() {
   const [sqlBusy, setSqlBusy] = useState(false);
   const [sqlError, setSqlError] = useState<string | null>(null);
   const [sqlResult, setSqlResult] = useState<SqlQueryResponse | null>(null);
+  const [savedSqlQueries, setSavedSqlQueries] = useState<SavedSqlQuery[]>([]);
+  const [savedSqlName, setSavedSqlName] = useState('');
+  const [savedSqlBusy, setSavedSqlBusy] = useState(false);
+  const [savedSqlNotice, setSavedSqlNotice] = useState<string | null>(null);
+  const analyticsDialogRef = useRef<HTMLDialogElement | null>(null);
 
   const niftiDialogRef = useRef<HTMLDialogElement | null>(null);
   const niftiFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -473,6 +483,7 @@ export function App() {
       worklistDialogRef.current,
       deidDialogRef.current,
       inferenceDialogRef.current,
+      analyticsDialogRef.current,
     ].filter((d): d is HTMLDialogElement => d !== null);
     if (dialogs.length === 0) return;
 
@@ -522,10 +533,77 @@ export function App() {
     }
   }, [handleApiError]);
 
+  const refreshSavedSqlQueries = useCallback(async () => {
+    try {
+      const list = await fetchSavedSqlQueries();
+      setSavedSqlQueries(list);
+    } catch {
+      // ignore on read failure
+    }
+  }, []);
+
   const openSqlDialog = useCallback(() => {
     setSqlError(null);
+    setSavedSqlNotice(null);
     sqlDialogRef.current?.showModal();
+    void refreshSavedSqlQueries();
+  }, [refreshSavedSqlQueries]);
+
+  const handleSaveCurrentSql = async () => {
+    const cleanName = savedSqlName.trim();
+    if (!cleanName || !sqlText.trim() || savedSqlBusy) {
+      setSqlError('Enter a name and non-empty SQL query before saving.');
+      return;
+    }
+    setSavedSqlBusy(true);
+    setSqlError(null);
+    setSavedSqlNotice(null);
+    try {
+      const created = await saveSqlQuery({
+        name: cleanName,
+        sql: sqlText.trim(),
+      });
+      setSavedSqlQueries((prev) => [created, ...prev.filter((q) => q.id !== created.id)]);
+      setSavedSqlName('');
+      setSavedSqlNotice(`Saved "${created.name}" to server storage.`);
+    } catch (err) {
+      if (err instanceof ApiUnauthorizedError || err instanceof ApiForbiddenError) {
+        handleApiError(err, 'Save SQL query denied');
+      }
+      setSqlError(err instanceof Error ? err.message : 'Failed to save SQL query');
+    } finally {
+      setSavedSqlBusy(false);
+    }
+  };
+
+  const handleDeleteSavedSql = async (id: string, name: string) => {
+    if (savedSqlBusy) return;
+    setSavedSqlBusy(true);
+    setSqlError(null);
+    setSavedSqlNotice(null);
+    try {
+      await deleteSavedSqlQuery(id);
+      setSavedSqlQueries((prev) => prev.filter((q) => q.id !== id));
+      setSavedSqlNotice(`Deleted "${name}".`);
+    } catch (err) {
+      if (err instanceof ApiUnauthorizedError || err instanceof ApiForbiddenError) {
+        handleApiError(err, 'Delete saved SQL denied');
+      }
+      setSqlError(err instanceof Error ? err.message : 'Failed to delete saved SQL query');
+    } finally {
+      setSavedSqlBusy(false);
+    }
+  };
+
+  const openAnalyticsDialog = useCallback(() => {
+    const dlg = analyticsDialogRef.current;
+    if (dlg) {
+      dlg.returnValue = '';
+      dlg.showModal();
+    }
   }, []);
+
+  const cohortAnalytics = useMemo(() => computeCohortAnalytics(studies), [studies]);
 
   // Toggle Keyboard Shortcuts (`?`) and SQL Explorer (`Q`) outside editable controls
   useEffect(() => {
@@ -1890,6 +1968,15 @@ export function App() {
             type="button"
             className="btn"
             disabled={authRequired}
+            title="Inspect cohort modality, anatomy, and year distributions"
+            onClick={openAnalyticsDialog}
+          >
+            Analytics
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={authRequired}
             title="DICOMweb UPS-RS AI & Clinical Worklist"
             onClick={() => void openWorklistDialog()}
           >
@@ -2575,6 +2662,18 @@ export function App() {
                   onChange={() => setExportFormat('parquet')}
                 />
                 <label htmlFor="export-fmt-parquet">Apache Parquet (.parquet)</label>
+              </span>
+              <span className="radio-option">
+                <input
+                  id="export-fmt-arrow"
+                  name="format"
+                  type="radio"
+                  value="arrow"
+                  className="radio-input"
+                  checked={exportFormat === 'arrow'}
+                  onChange={() => setExportFormat('arrow')}
+                />
+                <label htmlFor="export-fmt-arrow">Apache Arrow IPC (.arrow)</label>
               </span>
             </div>
           </fieldset>
@@ -3827,6 +3926,72 @@ export function App() {
             </div>
           </div>
 
+          <div className="saved-sql-save-row">
+            <label htmlFor="saved-sql-name">Save Query Name</label>
+            <input
+              id="saved-sql-name"
+              type="text"
+              maxLength={80}
+              className="text-input"
+              placeholder="e.g. CT Thoracic Cohort"
+              value={savedSqlName}
+              onChange={(e) => setSavedSqlName(e.target.value)}
+            />
+            <button
+              type="button"
+              className="btn"
+              disabled={!canAnnotate || savedSqlBusy || !sqlText.trim()}
+              title={!canAnnotate ? 'Requires annotate or admin role' : undefined}
+              onClick={() => void handleSaveCurrentSql()}
+            >
+              {savedSqlBusy ? 'Saving...' : 'Save Query'}
+            </button>
+          </div>
+
+          {savedSqlNotice && (
+            <div role="status" aria-live="polite" className="study-meta">
+              {savedSqlNotice}
+            </div>
+          )}
+
+          {savedSqlQueries.length > 0 && (
+            <section className="saved-sql-section" aria-label="Saved SQL Queries">
+              <h3 className="saved-sql-heading">Saved Server Queries</h3>
+              <ul className="saved-sql-list">
+                {savedSqlQueries.map((sq) => (
+                  <li key={sq.id} className="saved-sql-item">
+                    <div className="saved-sql-item-meta">
+                      <strong>{sq.name}</strong>
+                      <code className="saved-sql-code">{sq.sql}</code>
+                    </div>
+                    <div className="saved-sql-item-actions">
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => {
+                          setSqlText(sq.sql);
+                          setSqlError(null);
+                        }}
+                      >
+                        Load
+                      </button>
+                      {canAdmin && (
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={savedSqlBusy}
+                          onClick={() => void handleDeleteSavedSql(sq.id, sq.name)}
+                        >
+                          Delete
+                        </button>
+                      )}
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+
           {sqlError && (
             <div role="alert" className="bulk-tag-error">
               {sqlError}
@@ -3913,6 +4078,223 @@ export function App() {
             </button>
           </div>
         </form>
+      </dialog>
+
+      <dialog
+        ref={analyticsDialogRef}
+        className="upload-dialog analytics-dialog"
+        aria-labelledby="analytics-dialog-title"
+        {...({ closedby: 'any' } as Record<string, string>)}
+        onClose={() => {
+          if (analyticsDialogRef.current) analyticsDialogRef.current.returnValue = '';
+        }}
+      >
+        <div className="dialog-form">
+          <h2 id="analytics-dialog-title">Cohort Lakehouse Analytics</h2>
+          <p className="study-meta">
+            Interactive distribution summary across loaded Lance studies with one-click modality pivots and columnar exports.
+          </p>
+
+          <div className="analytics-kpis" role="region" aria-label="Cohort Totals">
+            <div className="analytics-kpi-card">
+              <span className="analytics-kpi-label">Studies</span>
+              <strong className="analytics-kpi-value">{cohortAnalytics.totalStudies}</strong>
+            </div>
+            <div className="analytics-kpi-card">
+              <span className="analytics-kpi-label">Series</span>
+              <strong className="analytics-kpi-value">{cohortAnalytics.totalSeries}</strong>
+            </div>
+            <div className="analytics-kpi-card">
+              <span className="analytics-kpi-label">Frames</span>
+              <strong className="analytics-kpi-value">
+                {cohortAnalytics.totalFrames.toLocaleString()}
+              </strong>
+            </div>
+            <div className="analytics-kpi-card">
+              <span className="analytics-kpi-label">3D Volumes</span>
+              <strong className="analytics-kpi-value">{cohortAnalytics.volumetricSeries}</strong>
+            </div>
+          </div>
+
+          {cohortAnalytics.modalities.length === 0 ? (
+            <p className="study-meta">
+              No studies match the current search filters. Seed phantoms or clear filters to inspect cohort distributions.
+            </p>
+          ) : (
+            <>
+              <div className="analytics-chart-grid">
+                <section className="analytics-chart-card" aria-label="Modality Distribution">
+                  <h3>Series by Modality</h3>
+                  <svg
+                    className="analytics-svg"
+                    viewBox={`0 0 360 ${Math.max(48, cohortAnalytics.modalities.length * 30 + 16)}`}
+                    role="img"
+                    aria-label={`Series by modality: ${cohortAnalytics.modalities
+                      .map((m) => `${m.label} ${m.count} series`)
+                      .join(', ')}`}
+                  >
+                    {(() => {
+                      const maxCnt = Math.max(1, ...cohortAnalytics.modalities.map((m) => m.count));
+                      return cohortAnalytics.modalities.map((bin, idx) => {
+                        const y = 8 + idx * 30;
+                        const barWidth = Math.max(4, Math.round((bin.count / maxCnt) * 200));
+                        return (
+                          <g key={bin.label}>
+                            <text x={4} y={y + 16} fill="#e2e8f0" fontSize="12" fontWeight="600">
+                              {bin.label}
+                            </text>
+                            <rect
+                              x={72}
+                              y={y + 4}
+                              width={barWidth}
+                              height={18}
+                              rx={4}
+                              fill="#38bdf8"
+                            />
+                            <text x={282} y={y + 16} fill="#cbd5e1" fontSize="12">
+                              {bin.count} ({bin.sharePct}%)
+                            </text>
+                          </g>
+                        );
+                      });
+                    })()}
+                  </svg>
+                  <div className="analytics-pivots" role="group" aria-label="Filter by Modality">
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => {
+                        void handleModalitySelect('ALL');
+                        analyticsDialogRef.current?.close();
+                      }}
+                    >
+                      All Modalities
+                    </button>
+                    {cohortAnalytics.modalities.map((m) => (
+                      <button
+                        key={m.label}
+                        type="button"
+                        className="btn"
+                        onClick={() => {
+                          void handleModalitySelect(m.label);
+                          analyticsDialogRef.current?.close();
+                        }}
+                      >
+                        Filter {m.label} ({m.count})
+                      </button>
+                    ))}
+                  </div>
+                </section>
+
+                <section className="analytics-chart-card" aria-label="Body Part & Study Year Breakdown">
+                  <h3>Top Body Parts</h3>
+                  <svg
+                    className="analytics-svg"
+                    viewBox={`0 0 360 ${Math.max(48, cohortAnalytics.bodyParts.length * 30 + 16)}`}
+                    role="img"
+                    aria-label={`Series by body part: ${cohortAnalytics.bodyParts
+                      .map((b) => `${b.label} ${b.count}`)
+                      .join(', ')}`}
+                  >
+                    {(() => {
+                      const maxCnt = Math.max(1, ...cohortAnalytics.bodyParts.map((b) => b.count));
+                      return cohortAnalytics.bodyParts.map((bin, idx) => {
+                        const y = 8 + idx * 30;
+                        const barWidth = Math.max(4, Math.round((bin.count / maxCnt) * 185));
+                        return (
+                          <g key={bin.label}>
+                            <text x={4} y={y + 16} fill="#e2e8f0" fontSize="11">
+                              {bin.label.slice(0, 12)}
+                            </text>
+                            <rect
+                              x={105}
+                              y={y + 4}
+                              width={barWidth}
+                              height={18}
+                              rx={4}
+                              fill="#34d399"
+                            />
+                            <text x={300} y={y + 16} fill="#cbd5e1" fontSize="12">
+                              {bin.count}
+                            </text>
+                          </g>
+                        );
+                      });
+                    })()}
+                  </svg>
+                  {cohortAnalytics.years.length > 0 && (
+                    <p className="study-meta">
+                      Study Years:{' '}
+                      {cohortAnalytics.years.map((y) => `${y.label} (${y.count})`).join(' · ')}
+                    </p>
+                  )}
+                </section>
+              </div>
+
+              <div tabIndex={0} role="region" aria-labelledby="analytics-table-caption" className="sql-table-wrap scroller">
+                <table className="sql-table">
+                  <caption id="analytics-table-caption" className="sr-only">
+                    Modality breakdown across loaded studies
+                  </caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">Modality</th>
+                      <th scope="col">Series</th>
+                      <th scope="col">Frames</th>
+                      <th scope="col">Share</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {cohortAnalytics.modalities.map((m) => (
+                      <tr key={m.label}>
+                        <th scope="row">{m.label}</th>
+                        <td>{m.count}</td>
+                        <td>{m.frameCount.toLocaleString()}</td>
+                        <td>{m.sharePct}%</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+
+          <div className="dialog-actions">
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                void downloadCohortExport({
+                  scope: 'series',
+                  format: 'arrow',
+                  modality,
+                }).then((dl) => triggerBlobDownload(dl.blob, dl.filename));
+              }}
+            >
+              Export Arrow IPC (.arrow)
+            </button>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                void downloadCohortExport({
+                  scope: 'series',
+                  format: 'parquet',
+                  modality,
+                }).then((dl) => triggerBlobDownload(dl.blob, dl.filename));
+              }}
+            >
+              Export Parquet (.parquet)
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => analyticsDialogRef.current?.close()}
+            >
+              Close
+            </button>
+          </div>
+        </div>
       </dialog>
 
       <dialog

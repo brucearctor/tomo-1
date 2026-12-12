@@ -44,6 +44,7 @@ pub fn classify_http_route(path: &str) -> &'static str {
         "/api/tags/bulk" => "/api/tags/bulk",
         "/api/search/by-image" => "/api/search/by-image",
         "/api/sql" => "/api/sql",
+        "/api/sql/saved" => "/api/sql/saved",
         "/api/maintenance/compact" => "/api/maintenance/compact",
         "/api/maintenance/reembed" => "/api/maintenance/reembed",
         "/api/maintenance/retention" => "/api/maintenance/retention",
@@ -80,6 +81,7 @@ pub fn classify_http_route(path: &str) -> &'static str {
                 "/api/workitems/{uid}"
             }
         }
+        p if p.starts_with("/api/sql/saved/") => "/api/sql/saved/{id}",
         p if p.starts_with("/fhir/ImagingStudy/") => "/fhir/ImagingStudy/{id}",
         p if p.starts_with("/fhir/DiagnosticReport/") => "/fhir/DiagnosticReport/{id}",
         p if p.starts_with("/fhir/Task/") => "/fhir/Task/{id}",

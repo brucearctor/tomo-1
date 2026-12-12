@@ -45,8 +45,9 @@ use crate::dicom_ingest::{
 };
 use crate::events::EventHub;
 use crate::export::{
-    format_cohort_ndjson, format_frames_cohort_csv, format_frames_cohort_parquet,
-    format_series_cohort_csv, format_series_cohort_parquet, negotiate_cohort_format, CohortFormat,
+    format_cohort_ndjson, format_frames_cohort_arrow_ipc, format_frames_cohort_csv,
+    format_frames_cohort_parquet, format_series_cohort_arrow_ipc, format_series_cohort_csv,
+    format_series_cohort_parquet, negotiate_cohort_format, CohortFormat,
 };
 use crate::fhir::{
     build_capability_statement, build_diagnostic_report, build_fhir_task, build_imaging_study,
@@ -85,8 +86,8 @@ use crate::render::{
     parse_window_param, render_frame_image, RenderFrameInput, RenderOptions, RenderedImageFormat,
 };
 use crate::sql::{
-    execute_store_sql, format_sql_result_csv, SqlQueryError, StoreSqlOptions, DEFAULT_SQL_MAX_ROWS,
-    DEFAULT_SQL_TIMEOUT_MS,
+    execute_store_sql, format_sql_result_csv, CreateSavedSqlRequest, SavedSqlError, SavedSqlStore,
+    SqlQueryError, StoreSqlOptions, DEFAULT_SQL_MAX_ROWS, DEFAULT_SQL_TIMEOUT_MS,
 };
 use crate::sr::{
     build_tid1500_measurement_sr, MeasurementInput, MeasurementSrRequest, MeasurementToolKind,
@@ -187,6 +188,7 @@ pub struct AppState {
     pub webhooks: Arc<WebhookDispatcher>,
     pub worklist: Arc<UpsWorklist>,
     pub events: Arc<EventHub>,
+    pub saved_sql: Arc<SavedSqlStore>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -702,6 +704,11 @@ pub fn build_router_with_metrics_jobs_audit_and_webhooks(
         .unwrap_or_else(|e| panic!("failed to initialize UPS-RS worklist: {e}")),
     );
     let events = Arc::new(EventHub::new(Arc::clone(&metrics)));
+    let saved_sql_path = store.local_root_dir().map(|p| p.join("saved_sql_queries.json"));
+    let saved_sql = Arc::new(
+        SavedSqlStore::new(saved_sql_path)
+            .unwrap_or_else(|e| panic!("failed to initialize saved SQL store: {e}")),
+    );
     let state = AppState {
         store,
         config: config_arc,
@@ -712,6 +719,7 @@ pub fn build_router_with_metrics_jobs_audit_and_webhooks(
         webhooks,
         worklist,
         events,
+        saved_sql,
     };
 
     let protected_router = Router::new()
@@ -731,6 +739,11 @@ pub fn build_router_with_metrics_jobs_audit_and_webhooks(
         .route("/api/search", get(search_get).post(search_post))
         .route("/api/search/by-image", post(search_by_image))
         .route("/api/sql", post(run_sql_query))
+        .route(
+            "/api/sql/saved",
+            get(list_saved_sql_queries).post(create_saved_sql_query),
+        )
+        .route("/api/sql/saved/{id}", delete(delete_saved_sql_query))
         .route("/api/studies/{study}", delete(delete_study))
         .route(
             "/api/studies/{study}/series/{series}",
@@ -1353,6 +1366,9 @@ async fn export_series_cohort(
         CohortFormat::Parquet => {
             format_series_cohort_parquet(&rows).map_err(ApiError::BadRequest)?
         }
+        CohortFormat::ArrowIpc => {
+            format_series_cohort_arrow_ipc(&rows).map_err(ApiError::BadRequest)?
+        }
     };
 
     audit_cohort_export("series", format.as_str(), resolved_version, rows.len());
@@ -1415,6 +1431,9 @@ async fn export_frames_cohort(
             .map_err(|e| ApiError::BadRequest(e.to_string()))?,
         CohortFormat::Parquet => {
             format_frames_cohort_parquet(&rows).map_err(ApiError::BadRequest)?
+        }
+        CohortFormat::ArrowIpc => {
+            format_frames_cohort_arrow_ipc(&rows).map_err(ApiError::BadRequest)?
         }
     };
 
@@ -4642,6 +4661,58 @@ async fn run_sql_query(
     } else {
         Ok(Json(result).into_response())
     }
+}
+
+async fn list_saved_sql_queries(State(state): State<AppState>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "queries": state.saved_sql.list(),
+    }))
+}
+
+async fn create_saved_sql_query(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    Json(req): Json<CreateSavedSqlRequest>,
+) -> Result<Response, ApiError> {
+    let created = state.saved_sql.create(req).map_err(|e| match e {
+        SavedSqlError::Invalid(m) => ApiError::BadRequest(m),
+        SavedSqlError::Conflict(m) => ApiError::Conflict(m),
+        SavedSqlError::NotFound(m) => ApiError::NotFound(m),
+    })?;
+    state.audit.record(
+        "saved_sql_created",
+        "ok",
+        auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "id": created.id,
+            "name": created.name,
+        }),
+    );
+    Ok((StatusCode::CREATED, Json(created)).into_response())
+}
+
+async fn delete_saved_sql_query(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let removed = state.saved_sql.delete(&id).map_err(|e| match e {
+        SavedSqlError::Invalid(m) => ApiError::BadRequest(m),
+        SavedSqlError::Conflict(m) => ApiError::Conflict(m),
+        SavedSqlError::NotFound(m) => ApiError::NotFound(m),
+    })?;
+    state.audit.record(
+        "saved_sql_deleted",
+        "ok",
+        auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "id": removed.id,
+            "name": removed.name,
+        }),
+    );
+    Ok(Json(serde_json::json!({
+        "deleted": removed,
+    })))
 }
 
 #[derive(Debug, Deserialize, Default)]

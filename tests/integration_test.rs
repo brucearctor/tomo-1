@@ -10111,3 +10111,190 @@ async fn test_v017_gsps_fhir_task_sync_and_wado_jpeg_transcode() {
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn test_v017_arrow_ipc_export_and_saved_sql_queries() {
+    use std::io::Cursor;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store_arc = Arc::new(DicomLanceStore::new(dir.path().to_path_buf()));
+    seed_phantoms_into_store(&store_arc).await.unwrap();
+
+    let cfg = ServerConfig {
+        read_tokens: vec!["t3-read".to_string()],
+        annotate_tokens: vec!["t3-ann".to_string()],
+        admin_tokens: vec!["t3-admin".to_string()],
+        ..Default::default()
+    };
+    let app = build_router_with_config(store_arc.clone(), None, cfg);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+
+    // 1. Apache Arrow IPC export (?format=arrow, ?format=ipc, and Accept header)
+    let arrow_series = client
+        .get(format!("http://{addr}/api/export/series?format=arrow"))
+        .header("Authorization", "Bearer t3-read")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(arrow_series.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        arrow_series
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "application/vnd.apache.arrow.file"
+    );
+    assert!(arrow_series
+        .headers()
+        .get(header::CONTENT_DISPOSITION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains(".arrow"));
+    let s_bytes = arrow_series.bytes().await.unwrap();
+    assert!(s_bytes.starts_with(b"ARROW1"));
+    let s_reader =
+        arrow_ipc::reader::FileReader::try_new(Cursor::new(s_bytes.as_ref()), None).unwrap();
+    let s_batches: Vec<arrow_array::RecordBatch> =
+        s_reader.collect::<Result<Vec<_>, _>>().unwrap();
+    let total_series: usize = s_batches.iter().map(|b| b.num_rows()).sum();
+    assert!(total_series >= 2);
+
+    let arrow_frames = client
+        .get(format!("http://{addr}/api/export/frames?format=ipc"))
+        .header("Authorization", "Bearer t3-read")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(arrow_frames.status(), reqwest::StatusCode::OK);
+    let f_bytes = arrow_frames.bytes().await.unwrap();
+    assert!(f_bytes.starts_with(b"ARROW1"));
+    let f_reader =
+        arrow_ipc::reader::FileReader::try_new(Cursor::new(f_bytes.as_ref()), None).unwrap();
+    let f_batches: Vec<arrow_array::RecordBatch> =
+        f_reader.collect::<Result<Vec<_>, _>>().unwrap();
+    let total_frames: usize = f_batches.iter().map(|b| b.num_rows()).sum();
+    assert!(total_frames >= 2);
+
+    let accept_arrow = client
+        .get(format!("http://{addr}/api/export/series"))
+        .header("Authorization", "Bearer t3-read")
+        .header(header::ACCEPT, "application/vnd.apache.arrow.file")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(accept_arrow.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        accept_arrow
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "application/vnd.apache.arrow.file"
+    );
+
+    // 2. Durable Saved SQL RBAC, read-only guard, persistence, and delete
+    let forbid_post = client
+        .post(format!("http://{addr}/api/sql/saved"))
+        .header("Authorization", "Bearer t3-read")
+        .json(&serde_json::json!({
+            "name": "Denied",
+            "sql": "SELECT COUNT(*) FROM dicom_series"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbid_post.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let bad_sql = client
+        .post(format!("http://{addr}/api/sql/saved"))
+        .header("Authorization", "Bearer t3-ann")
+        .json(&serde_json::json!({
+            "name": "Mutate",
+            "sql": "DELETE FROM dicom_series"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_sql.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let create_sql = client
+        .post(format!("http://{addr}/api/sql/saved"))
+        .header("Authorization", "Bearer t3-ann")
+        .json(&serde_json::json!({
+            "name": "CT Series Inventory",
+            "description": "Count CT series",
+            "sql": "SELECT modality, COUNT(*) AS cnt FROM dicom_series GROUP BY modality;"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_sql.status(), reqwest::StatusCode::CREATED);
+    let created_json: serde_json::Value = create_sql.json().await.unwrap();
+    let saved_id = created_json["id"].as_str().unwrap().to_string();
+    assert_eq!(created_json["name"], "CT Series Inventory");
+    assert_eq!(
+        created_json["sql"],
+        "SELECT modality, COUNT(*) AS cnt FROM dicom_series GROUP BY modality"
+    );
+
+    let listed: serde_json::Value = client
+        .get(format!("http://{addr}/api/sql/saved"))
+        .header("Authorization", "Bearer t3-read")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(listed["queries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|q| q["id"] == saved_id));
+
+    // Verify durable disk persistence file
+    let persisted_path = dir.path().join("saved_sql_queries.json");
+    let reloaded = dicom_lance::sql::SavedSqlStore::new(Some(persisted_path)).unwrap();
+    assert!(reloaded.list().iter().any(|q| q.id == saved_id));
+
+    // Annotate role cannot delete (Admin required)
+    let forbid_del = client
+        .delete(format!("http://{addr}/api/sql/saved/{saved_id}"))
+        .header("Authorization", "Bearer t3-ann")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbid_del.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let admin_del = client
+        .delete(format!("http://{addr}/api/sql/saved/{saved_id}"))
+        .header("Authorization", "Bearer t3-admin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin_del.status(), reqwest::StatusCode::OK);
+
+    let openapi: serde_json::Value = client
+        .get(format!("http://{addr}/api/openapi.json"))
+        .header("Authorization", "Bearer t3-read")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(openapi["paths"]["/api/sql/saved"].is_object());
+    assert!(openapi["paths"]["/api/sql/saved/{id}"].is_object());
+
+    server_handle.abort();
+}

@@ -130,6 +130,7 @@ pub fn required_role_for_request(method: &Method, path: &str) -> Role {
     }
 
     if path == "/api/tags/bulk"
+        || (*method == Method::POST && path == "/api/sql/saved")
         || (path.starts_with("/api/studies/")
             && (path.ends_with("/tags")
                 || path.ends_with("/measurements/sr")

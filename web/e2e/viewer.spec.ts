@@ -330,6 +330,14 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
       }),
     );
 
+    await page.route('**/api/sql/saved**', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ queries: [] }),
+      }),
+    );
+
     await page.route('**/api/studies/**/similar**', (route) =>
       route.fulfill({
         status: 200,
@@ -2266,6 +2274,9 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
     await expect(
       exportDialog.getByRole('radio', { name: /Apache Parquet \(\.parquet/i }),
     ).toBeVisible();
+    await expect(
+      exportDialog.getByRole('radio', { name: /Apache Arrow IPC \(\.arrow/i }),
+    ).toBeVisible();
     await exportDialog.getByRole('button', { name: 'Cancel' }).click();
 
     // 3. Worklist modal opens and passes Axe WCAG 2.2 AA
@@ -2367,6 +2378,67 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
       .analyze();
     expect(gspsA11y.violations).toEqual([]);
     await gspsPanel.getByRole('button', { name: 'Close' }).click();
+
+    // 9. Saved SQL Queries in SQL Explorer + Cohort Analytics SVG modal + Axe WCAG 2.2 AA
+    const savedSqlRows: Array<Record<string, unknown>> = [];
+    await page.route('**/api/sql/saved**', async (route) => {
+      if (route.request().method() === 'POST') {
+        const body = route.request().postDataJSON() as { name: string; sql: string };
+        const entry = {
+          id: 'sql_e2e_1',
+          name: body.name,
+          description: '',
+          sql: body.sql,
+          created_at_unix_secs: 1_765_540_000,
+          updated_at_unix_secs: 1_765_540_000,
+        };
+        savedSqlRows.unshift(entry);
+        return route.fulfill({
+          status: 201,
+          contentType: 'application/json',
+          body: JSON.stringify(entry),
+        });
+      }
+      if (route.request().method() === 'DELETE') {
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ deleted: savedSqlRows[0] ?? {} }),
+        });
+      }
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ queries: savedSqlRows }),
+      });
+    });
+
+    await page.getByRole('button', { name: 'SQL Explorer', exact: true }).click();
+    const sqlDialog = page.getByRole('dialog', { name: 'Lakehouse SQL Explorer' });
+    await expect(sqlDialog).toBeVisible();
+    await sqlDialog.locator('#saved-sql-name').fill('E2E Saved CT Query');
+    await sqlDialog.getByRole('button', { name: 'Save Query' }).click();
+    await expect(sqlDialog.getByText(/Saved "E2E Saved CT Query"/i)).toBeVisible();
+    await expect(sqlDialog.getByText('E2E Saved CT Query', { exact: true })).toBeVisible();
+    const savedSqlA11y = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+      .options({ rules: { 'target-size': { enabled: true } } })
+      .analyze();
+    expect(savedSqlA11y.violations).toEqual([]);
+    await sqlDialog.getByRole('button', { name: 'Close' }).click();
+
+    await page.getByRole('button', { name: 'Analytics', exact: true }).click();
+    const analyticsDialog = page.getByRole('dialog', { name: 'Cohort Lakehouse Analytics' });
+    await expect(analyticsDialog).toBeVisible();
+    await expect(analyticsDialog.getByRole('img', { name: /Series by modality/i })).toBeVisible();
+    await expect(analyticsDialog.getByRole('rowheader', { name: 'CT' })).toBeVisible();
+    const analyticsA11y = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+      .options({ rules: { 'target-size': { enabled: true } } })
+      .analyze();
+    expect(analyticsA11y.violations).toEqual([]);
+    await analyticsDialog.getByRole('button', { name: 'Filter CT (1)' }).click();
+    await expect(analyticsDialog).not.toBeVisible();
 
     const storageCounts = await page.evaluate(() => ({
       local: window.localStorage.length,

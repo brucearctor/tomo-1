@@ -150,12 +150,12 @@ pub fn build_openapi_spec() -> Value {
     add_path(
         &mut paths,
         "/api/export/series",
-        json!({ "get": op("Export filtered dicom_series cohort metadata (CSV, NDJSON, JSON, Parquet)", "read", &["Lakehouse"], None) }),
+        json!({ "get": op("Export filtered dicom_series cohort metadata (CSV, NDJSON, JSON, Parquet, Arrow IPC)", "read", &["Lakehouse"], None) }),
     );
     add_path(
         &mut paths,
         "/api/export/frames",
-        json!({ "get": op("Export filtered dicom_frames cohort metadata (CSV, NDJSON, JSON, Parquet)", "read", &["Lakehouse"], None) }),
+        json!({ "get": op("Export filtered dicom_frames cohort metadata (CSV, NDJSON, JSON, Parquet, Arrow IPC)", "read", &["Lakehouse"], None) }),
     );
     add_path(
         &mut paths,
@@ -205,6 +205,21 @@ pub fn build_openapi_spec() -> Value {
                     }
                 })),
             )
+        }),
+    );
+    add_path(
+        &mut paths,
+        "/api/sql/saved",
+        json!({
+            "get": op("List durable server-side saved read-only SQL queries", "read", &["Lakehouse"], None),
+            "post": op("Save a validated read-only SQL query to durable disk storage", "annotate", &["Lakehouse"], None)
+        }),
+    );
+    add_path(
+        &mut paths,
+        "/api/sql/saved/{id}",
+        json!({
+            "delete": op("Delete a durable saved SQL query", "admin", &["Lakehouse"], None)
         }),
     );
     add_path(
@@ -284,6 +299,21 @@ pub fn build_openapi_spec() -> Value {
     );
     add_path(
         &mut paths,
+        "/api/sql/saved",
+        json!({
+            "get": op("List durable server-side saved read-only SQL queries", "read", &["Lakehouse"], None),
+            "post": op("Save a validated read-only SQL query to durable disk storage", "annotate", &["Lakehouse"], None)
+        }),
+    );
+    add_path(
+        &mut paths,
+        "/api/sql/saved/{id}",
+        json!({
+            "delete": op("Delete a durable saved SQL query", "admin", &["Lakehouse"], None)
+        }),
+    );
+    add_path(
+        &mut paths,
         "/api/studies/{study}/series/{series}/frames-manifest",
         json!({ "get": op("Fetch zero-blob per-frame geometry and metadata manifest for viewer setup", "read", &["Studies"], None) }),
     );
@@ -338,6 +368,21 @@ pub fn build_openapi_spec() -> Value {
     );
     add_path(
         &mut paths,
+        "/api/sql/saved",
+        json!({
+            "get": op("List durable server-side saved read-only SQL queries", "read", &["Lakehouse"], None),
+            "post": op("Save a validated read-only SQL query to durable disk storage", "annotate", &["Lakehouse"], None)
+        }),
+    );
+    add_path(
+        &mut paths,
+        "/api/sql/saved/{id}",
+        json!({
+            "delete": op("Delete a durable saved SQL query", "admin", &["Lakehouse"], None)
+        }),
+    );
+    add_path(
+        &mut paths,
         "/api/inference/models",
         json!({
             "get": op(
@@ -365,6 +410,21 @@ pub fn build_openapi_spec() -> Value {
                     }
                 })),
             )
+        }),
+    );
+    add_path(
+        &mut paths,
+        "/api/sql/saved",
+        json!({
+            "get": op("List durable server-side saved read-only SQL queries", "read", &["Lakehouse"], None),
+            "post": op("Save a validated read-only SQL query to durable disk storage", "annotate", &["Lakehouse"], None)
+        }),
+    );
+    add_path(
+        &mut paths,
+        "/api/sql/saved/{id}",
+        json!({
+            "delete": op("Delete a durable saved SQL query", "admin", &["Lakehouse"], None)
         }),
     );
     add_path(
@@ -442,6 +502,21 @@ pub fn build_openapi_spec() -> Value {
                     }
                 })),
             )
+        }),
+    );
+    add_path(
+        &mut paths,
+        "/api/sql/saved",
+        json!({
+            "get": op("List durable server-side saved read-only SQL queries", "read", &["Lakehouse"], None),
+            "post": op("Save a validated read-only SQL query to durable disk storage", "annotate", &["Lakehouse"], None)
+        }),
+    );
+    add_path(
+        &mut paths,
+        "/api/sql/saved/{id}",
+        json!({
+            "delete": op("Delete a durable saved SQL query", "admin", &["Lakehouse"], None)
         }),
     );
     add_path(

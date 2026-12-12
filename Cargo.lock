@@ -2376,6 +2376,7 @@ dependencies = [
  "arrow-buffer",
  "arrow-cast",
  "arrow-csv",
+ "arrow-ipc",
  "arrow-json",
  "arrow-schema",
  "axum",

@@ -252,7 +252,7 @@ export interface DatasetVersionsReport {
 }
 
 export type CohortScope = 'series' | 'frames';
-export type CohortExportFormat = 'csv' | 'ndjson' | 'json' | 'parquet';
+export type CohortExportFormat = 'csv' | 'ndjson' | 'json' | 'parquet' | 'arrow';
 
 export interface CohortExportOptions {
   scope: CohortScope;
@@ -1929,4 +1929,57 @@ export async function updateFhirTask(
     throw new Error(`Failed updating FHIR Task (${res.status}): ${body}`);
   }
   return (await res.json()) as FhirTaskResource;
+}
+
+export interface SavedSqlQuery {
+  id: string;
+  name: string;
+  description: string;
+  sql: string;
+  created_at_unix_secs: number;
+  updated_at_unix_secs: number;
+}
+
+export interface CreateSavedSqlRequest {
+  name: string;
+  description?: string;
+  sql: string;
+}
+
+export async function fetchSavedSqlQueries(): Promise<SavedSqlQuery[]> {
+  const res = await apiFetch('/api/sql/saved', {
+    headers: { Accept: 'application/json' },
+  });
+  if (!res.ok) {
+    throw new Error(`Failed loading saved SQL queries (${res.status})`);
+  }
+  const json = (await res.json()) as { queries?: SavedSqlQuery[] };
+  return json.queries ?? [];
+}
+
+export async function saveSqlQuery(req: CreateSavedSqlRequest): Promise<SavedSqlQuery> {
+  const res = await apiFetch('/api/sql/saved', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify(req),
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`Failed saving SQL query (${res.status}): ${body}`);
+  }
+  return (await res.json()) as SavedSqlQuery;
+}
+
+export async function deleteSavedSqlQuery(id: string): Promise<void> {
+  const res = await apiFetch(`/api/sql/saved/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    headers: { Accept: 'application/json' },
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`Failed deleting saved SQL query (${res.status}): ${body}`);
+  }
 }

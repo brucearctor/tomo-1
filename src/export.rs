@@ -3,6 +3,7 @@ use std::fmt::Write;
 use std::sync::Arc;
 
 use arrow_array::{BooleanArray, Float64Array, Int32Array, RecordBatch, StringArray};
+use arrow_ipc::writer::FileWriter as ArrowIpcFileWriter;
 use arrow_schema::{DataType, Field, Schema};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
@@ -18,6 +19,7 @@ pub enum CohortFormat {
     Ndjson,
     Json,
     Parquet,
+    ArrowIpc,
 }
 
 impl CohortFormat {
@@ -27,6 +29,7 @@ impl CohortFormat {
             Self::Ndjson => "ndjson",
             Self::Json => "json",
             Self::Parquet => "parquet",
+            Self::ArrowIpc => "arrow",
         }
     }
 
@@ -40,6 +43,7 @@ impl CohortFormat {
             Self::Ndjson => "application/x-ndjson; charset=utf-8",
             Self::Json => "application/json",
             Self::Parquet => "application/vnd.apache.parquet",
+            Self::ArrowIpc => "application/vnd.apache.arrow.file",
         }
     }
 }
@@ -55,8 +59,9 @@ pub fn negotiate_cohort_format(
             "ndjson" | "jsonl" => Ok(CohortFormat::Ndjson),
             "json" => Ok(CohortFormat::Json),
             "parquet" | "pq" => Ok(CohortFormat::Parquet),
+            "arrow" | "ipc" | "arrow-ipc" | "feather" => Ok(CohortFormat::ArrowIpc),
             other => Err(format!(
-                "unsupported export format {other:?}; supported formats: csv, ndjson, json, parquet"
+                "unsupported export format {other:?}; supported formats: csv, ndjson, json, parquet, arrow"
             )),
         };
     }
@@ -103,6 +108,9 @@ pub fn negotiate_cohort_format(
             "application/vnd.apache.parquet" | "application/x-parquet" | "application/parquet" => {
                 Some((2u8, CohortFormat::Parquet))
             }
+            "application/vnd.apache.arrow.file"
+            | "application/vnd.apache.arrow.stream"
+            | "application/x-arrow" => Some((2u8, CohortFormat::ArrowIpc)),
             "*/*" | "text/*" | "application/*" => Some((0u8, CohortFormat::Csv)),
             _ => None,
         };
@@ -124,7 +132,7 @@ pub fn negotiate_cohort_format(
     }
 
     best.map(|(_, _, _, fmt)| fmt).ok_or_else(|| {
-        format!("unsupported Accept header {raw_accept:?} for cohort export; supported: text/csv, application/x-ndjson, application/json, application/vnd.apache.parquet")
+        format!("unsupported Accept header {raw_accept:?} for cohort export; supported: text/csv, application/x-ndjson, application/json, application/vnd.apache.parquet, application/vnd.apache.arrow.file")
     })
 }
 
@@ -355,8 +363,20 @@ fn write_parquet_batch(batch: &RecordBatch) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-/// Encodes `SeriesSummary` rows into a Snappy-compressed Apache Parquet byte stream (zero pixel blob I/O).
-pub fn format_series_cohort_parquet(rows: &[SeriesSummary]) -> Result<Vec<u8>, String> {
+fn write_arrow_ipc_batch(batch: &RecordBatch) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    let mut writer = ArrowIpcFileWriter::try_new(&mut buf, batch.schema().as_ref())
+        .map_err(|e| format!("arrow ipc writer init error: {e}"))?;
+    writer
+        .write(batch)
+        .map_err(|e| format!("arrow ipc write error: {e}"))?;
+    writer
+        .finish()
+        .map_err(|e| format!("arrow ipc finish error: {e}"))?;
+    Ok(buf)
+}
+
+fn build_series_cohort_batch(rows: &[SeriesSummary]) -> Result<RecordBatch, String> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("study_instance_uid", DataType::Utf8, false),
         Field::new("series_instance_uid", DataType::Utf8, false),
@@ -384,7 +404,7 @@ pub fn format_series_cohort_parquet(rows: &[SeriesSummary]) -> Result<Vec<u8>, S
     ]));
 
     let cohort_tags: Vec<String> = rows.iter().map(|r| r.cohort_tags.join(";")).collect();
-    let batch = RecordBatch::try_new(
+    RecordBatch::try_new(
         schema,
         vec![
             Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.study_instance_uid.as_str()))),
@@ -412,13 +432,22 @@ pub fn format_series_cohort_parquet(rows: &[SeriesSummary]) -> Result<Vec<u8>, S
             Arc::new(StringArray::from_iter_values(cohort_tags.iter().map(String::as_str))),
         ],
     )
-    .map_err(|e| format!("series parquet batch error: {e}"))?;
+    .map_err(|e| format!("series cohort batch error: {e}"))
+}
 
+/// Encodes `SeriesSummary` rows into a Snappy-compressed Apache Parquet byte stream (zero pixel blob I/O).
+pub fn format_series_cohort_parquet(rows: &[SeriesSummary]) -> Result<Vec<u8>, String> {
+    let batch = build_series_cohort_batch(rows)?;
     write_parquet_batch(&batch)
 }
 
-/// Encodes `FrameCohortRow` slices into a Snappy-compressed Apache Parquet byte stream (zero pixel data).
-pub fn format_frames_cohort_parquet(rows: &[FrameCohortRow]) -> Result<Vec<u8>, String> {
+/// Encodes `SeriesSummary` rows into an Apache Arrow IPC File stream (zero pixel blob I/O).
+pub fn format_series_cohort_arrow_ipc(rows: &[SeriesSummary]) -> Result<Vec<u8>, String> {
+    let batch = build_series_cohort_batch(rows)?;
+    write_arrow_ipc_batch(&batch)
+}
+
+fn build_frames_cohort_batch(rows: &[FrameCohortRow]) -> Result<RecordBatch, String> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("study_instance_uid", DataType::Utf8, false),
         Field::new("series_instance_uid", DataType::Utf8, false),
@@ -452,7 +481,7 @@ pub fn format_frames_cohort_parquet(rows: &[FrameCohortRow]) -> Result<Vec<u8>, 
         Field::new("ipp_z", DataType::Float64, false),
     ]));
 
-    let batch = RecordBatch::try_new(
+    RecordBatch::try_new(
         schema,
         vec![
             Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.study_instance_uid.as_str()))),
@@ -487,9 +516,19 @@ pub fn format_frames_cohort_parquet(rows: &[FrameCohortRow]) -> Result<Vec<u8>, 
             Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.ipp_z))),
         ],
     )
-    .map_err(|e| format!("frames parquet batch error: {e}"))?;
+    .map_err(|e| format!("frames cohort batch error: {e}"))
+}
 
+/// Encodes `FrameCohortRow` slices into a Snappy-compressed Apache Parquet byte stream (zero pixel data).
+pub fn format_frames_cohort_parquet(rows: &[FrameCohortRow]) -> Result<Vec<u8>, String> {
+    let batch = build_frames_cohort_batch(rows)?;
     write_parquet_batch(&batch)
+}
+
+/// Encodes `FrameCohortRow` slices into an Apache Arrow IPC File stream (zero pixel data).
+pub fn format_frames_cohort_arrow_ipc(rows: &[FrameCohortRow]) -> Result<Vec<u8>, String> {
+    let batch = build_frames_cohort_batch(rows)?;
+    write_arrow_ipc_batch(&batch)
 }
 
 #[cfg(test)]
@@ -538,5 +577,26 @@ mod tests {
         let batches: Vec<RecordBatch> = reader.collect::<Result<Vec<_>, _>>().unwrap();
         let total: usize = batches.iter().map(|b| b.num_rows()).sum();
         assert_eq!(total, 1);
+
+        assert_eq!(
+            negotiate_cohort_format(Some("arrow"), None).unwrap(),
+            CohortFormat::ArrowIpc
+        );
+        assert_eq!(
+            negotiate_cohort_format(Some("ipc"), None).unwrap(),
+            CohortFormat::ArrowIpc
+        );
+        assert_eq!(
+            negotiate_cohort_format(None, Some("application/vnd.apache.arrow.file")).unwrap(),
+            CohortFormat::ArrowIpc
+        );
+
+        let arrow_bytes = format_series_cohort_arrow_ipc(&rows).expect("encode series arrow ipc");
+        assert!(arrow_bytes.starts_with(b"ARROW1"));
+        let reader = arrow_ipc::reader::FileReader::try_new(std::io::Cursor::new(arrow_bytes), None)
+            .unwrap();
+        let arrow_batches: Vec<RecordBatch> = reader.collect::<Result<Vec<_>, _>>().unwrap();
+        let arrow_total: usize = arrow_batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(arrow_total, 1);
     }
 }
