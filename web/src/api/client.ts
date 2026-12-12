@@ -1761,3 +1761,172 @@ export async function runSeriesInference(
   }
   return (await res.json()) as InferenceRunResponse;
 }
+
+export interface GspsTextAnnotation {
+  text: string;
+  anchor_x?: number | null;
+  anchor_y?: number | null;
+  bounding_box_tl?: [number, number] | null;
+  bounding_box_br?: [number, number] | null;
+}
+
+export interface GspsSummary {
+  pr_series_instance_uid: string;
+  pr_sop_instance_uid: string;
+  referenced_study_uid: string;
+  referenced_series_uid?: string | null;
+  referenced_sop_instance_uids: string[];
+  label: string;
+  description: string;
+  creator_name: string;
+  creation_date: string;
+  window_center?: number | null;
+  window_width?: number | null;
+  invert: boolean;
+  rotation_deg: number;
+  horizontal_flip: boolean;
+  text_annotations: GspsTextAnnotation[];
+}
+
+export interface CreateGspsRequest {
+  label: string;
+  description?: string;
+  creator_name?: string;
+  window_center?: number;
+  window_width?: number;
+  invert?: boolean;
+  rotation_deg?: number;
+  horizontal_flip?: boolean;
+  referenced_sop_instance_uids?: string[];
+  text_annotations?: GspsTextAnnotation[];
+  deidentify?: boolean;
+}
+
+export interface CreateGspsResponse {
+  pr_series_instance_uid: string;
+  pr_sop_instance_uid: string;
+  summary: GspsSummary;
+  ingested_instances: number;
+}
+
+export async function fetchSeriesPresentationStates(
+  studyUid: string,
+  seriesUid: string,
+): Promise<GspsSummary[]> {
+  const res = await apiFetch(
+    `/api/studies/${encodeURIComponent(studyUid)}/series/${encodeURIComponent(seriesUid)}/presentation-states`,
+    {
+      headers: { Accept: 'application/json' },
+    },
+  );
+  if (!res.ok) {
+    throw new Error(`Failed loading presentation states (${res.status})`);
+  }
+  const json = (await res.json()) as { presentation_states?: GspsSummary[] };
+  return json.presentation_states ?? [];
+}
+
+export async function createSeriesPresentationState(
+  studyUid: string,
+  seriesUid: string,
+  req: CreateGspsRequest,
+): Promise<CreateGspsResponse> {
+  const res = await apiFetch(
+    `/api/studies/${encodeURIComponent(studyUid)}/series/${encodeURIComponent(seriesUid)}/presentation-states`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify(req),
+    },
+  );
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`Failed creating presentation state (${res.status}): ${body}`);
+  }
+  return (await res.json()) as CreateGspsResponse;
+}
+
+export interface FhirTaskResource {
+  resourceType: 'Task';
+  id?: string;
+  status: string;
+  intent?: string;
+  priority?: string;
+  code?: { text?: string; coding?: Array<{ code?: string; display?: string }> };
+  description?: string;
+  focus?: { reference?: string };
+  for?: { identifier?: { value?: string }; display?: string };
+  owner?: { display?: string; reference?: string };
+  identifier?: Array<{ system?: string; value?: string }>;
+  input?: Array<{ type?: { text?: string }; valueString?: string }>;
+  output?: Array<{ type?: { text?: string }; valueString?: string }>;
+  statusReason?: { text?: string };
+}
+
+export async function fetchFhirTasks(params?: {
+  status?: string;
+  priority?: string;
+  patient?: string;
+  focus?: string;
+  code?: string;
+}): Promise<FhirTaskResource[]> {
+  const qs = new URLSearchParams();
+  if (params?.status) qs.set('status', params.status);
+  if (params?.priority) qs.set('priority', params.priority);
+  if (params?.patient) qs.set('patient', params.patient);
+  if (params?.focus) qs.set('focus', params.focus);
+  if (params?.code) qs.set('code', params.code);
+  const query = qs.toString();
+  const res = await apiFetch(`/fhir/Task${query ? `?${query}` : ''}`, {
+    headers: { Accept: 'application/fhir+json, application/json' },
+  });
+  if (!res.ok) {
+    throw new Error(`Failed searching FHIR Tasks (${res.status})`);
+  }
+  const bundle = (await res.json()) as {
+    entry?: Array<{ resource?: FhirTaskResource }>;
+  };
+  return (bundle.entry ?? [])
+    .map((e) => e.resource)
+    .filter((r): r is FhirTaskResource => Boolean(r));
+}
+
+export async function createFhirTask(
+  task: Omit<FhirTaskResource, 'resourceType'> & { resourceType?: 'Task' },
+): Promise<FhirTaskResource> {
+  const res = await apiFetch('/fhir/Task', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/fhir+json',
+      Accept: 'application/fhir+json, application/json',
+    },
+    body: JSON.stringify({ resourceType: 'Task', ...task }),
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`Failed creating FHIR Task (${res.status}): ${body}`);
+  }
+  return (await res.json()) as FhirTaskResource;
+}
+
+export async function updateFhirTask(
+  id: string,
+  task: Partial<FhirTaskResource> & { status: string },
+): Promise<FhirTaskResource> {
+  const res = await apiFetch(`/fhir/Task/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/fhir+json',
+      Accept: 'application/fhir+json, application/json',
+    },
+    body: JSON.stringify({ resourceType: 'Task', id, ...task }),
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`Failed updating FHIR Task (${res.status}): ${body}`);
+  }
+  return (await res.json()) as FhirTaskResource;
+}

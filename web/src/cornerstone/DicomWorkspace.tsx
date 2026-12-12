@@ -27,14 +27,18 @@ import {
   computeVoiRange,
   createMeasurementSrDicom,
   createMeasurementSrDirect,
+  createSeriesPresentationState,
   fetchFramesManifest,
   fetchInstanceWadoMetadata,
   fetchSeriesMetadata,
+  fetchSeriesPresentationStates,
   fetchSeriesSegmentations,
   fetchSimilarFrames,
   type FrameDescriptor,
   getAuthHeaders,
   getPresetsForModality,
+  type GspsSummary,
+  type GspsTextAnnotation,
   type SegmentationMetadata,
   type SeriesSummary,
   type SimilarFrameHit,
@@ -169,6 +173,7 @@ function applyActiveTool(toolGroupId: string, active: ToolMode, mode: ViewMode):
 
 const EMPTY_FRAMES: FrameDescriptor[] = [];
 const EMPTY_SEGMENTATIONS: SegmentationMetadata[] = [];
+const EMPTY_PRESENTATION_STATES: GspsSummary[] = [];
 
 export function DicomWorkspace({
   series,
@@ -214,10 +219,12 @@ export function DicomWorkspace({
     seriesUid: string | null;
     frames: FrameDescriptor[];
     segmentations: SegmentationMetadata[];
+    presentationStates: GspsSummary[];
   }>({
     seriesUid: null,
     frames: EMPTY_FRAMES,
     segmentations: EMPTY_SEGMENTATIONS,
+    presentationStates: EMPTY_PRESENTATION_STATES,
   });
   const isSeriesDataCurrent =
     Boolean(series) && seriesData.seriesUid === series!.series_instance_uid;
@@ -225,6 +232,9 @@ export function DicomWorkspace({
   const segmentations = isSeriesDataCurrent
     ? seriesData.segmentations
     : EMPTY_SEGMENTATIONS;
+  const presentationStates = isSeriesDataCurrent
+    ? seriesData.presentationStates
+    : EMPTY_PRESENTATION_STATES;
   const [sliceIndex, setSliceIndex] = useState<number>(0);
   const [loadStatus, setLoadStatus] = useState<string>('Select a series to load');
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -264,6 +274,18 @@ export function DicomWorkspace({
   const [cineMode, setCineMode] = useState<CinePlayMode>('loop');
   const [showHistogram, setShowHistogram] = useState<boolean>(false);
   const [histogramData, setHistogramData] = useState<IntensityHistogramResult | null>(null);
+  const [showGsps, setShowGsps] = useState<boolean>(false);
+  const [activeGspsId, setActiveGspsId] = useState<string | null>(null);
+  const [gspsInverted, setGspsInverted] = useState<boolean>(false);
+  const [gspsRotationDeg, setGspsRotationDeg] = useState<number>(0);
+  const [gspsFlipH, setGspsFlipH] = useState<boolean>(false);
+  const [activeGspsAnnotations, setActiveGspsAnnotations] = useState<GspsTextAnnotation[]>([]);
+  const [gspsLabel, setGspsLabel] = useState<string>('CLINICAL_VIEW');
+  const [gspsDesc, setGspsDesc] = useState<string>('');
+  const [gspsNote, setGspsNote] = useState<string>('');
+  const [gspsSaving, setGspsSaving] = useState<boolean>(false);
+  const [gspsError, setGspsError] = useState<string | null>(null);
+  const [gspsStatus, setGspsStatus] = useState<string | null>(null);
 
   const toolbarRef = useRef<HTMLDivElement | null>(null);
   const stackElRef = useRef<HTMLDivElement | null>(null);
@@ -313,6 +335,7 @@ export function DicomWorkspace({
         (s) =>
           s.frame_count > 0 &&
           s.modality !== 'SEG' &&
+          s.modality !== 'PR' &&
           s.series_instance_uid !== series?.series_instance_uid,
       ),
     [allImagingSeries, series?.series_instance_uid],
@@ -353,6 +376,7 @@ export function DicomWorkspace({
       seriesUid: null,
       frames: EMPTY_FRAMES,
       segmentations: EMPTY_SEGMENTATIONS,
+      presentationStates: EMPTY_PRESENTATION_STATES,
     });
     setCompareFrames(EMPTY_FRAMES);
     setCompareSliceIndex(0);
@@ -383,6 +407,15 @@ export function DicomWorkspace({
     setHeaderError(null);
     setHeaderDoc(null);
     setHeaderCopyStatus(null);
+    setShowHistogram(false);
+    setShowGsps(false);
+    setActiveGspsId(null);
+    setGspsInverted(false);
+    setGspsRotationDeg(0);
+    setGspsFlipH(false);
+    setActiveGspsAnnotations([]);
+    setGspsError(null);
+    setGspsStatus(null);
     headerCacheRef.current.clear();
     setMprFocalPoint(null);
   }, [series?.series_instance_uid]);
@@ -408,7 +441,7 @@ export function DicomWorkspace({
 
       try {
         await initCornerstoneOnce();
-        const [metaList, manifest, segList] = await Promise.all([
+        const [metaList, manifest, segList, gspsList] = await Promise.all([
           fetchSeriesMetadata(
             activeSeries.study_instance_uid,
             activeSeries.series_instance_uid,
@@ -417,9 +450,15 @@ export function DicomWorkspace({
             activeSeries.study_instance_uid,
             activeSeries.series_instance_uid,
           ),
-          activeSeries.modality === 'SEG'
+          activeSeries.modality === 'SEG' || activeSeries.modality === 'PR'
             ? Promise.resolve([])
             : fetchSeriesSegmentations(
+                activeSeries.study_instance_uid,
+                activeSeries.series_instance_uid,
+              ).catch(() => []),
+          activeSeries.modality === 'SEG' || activeSeries.modality === 'PR'
+            ? Promise.resolve([])
+            : fetchSeriesPresentationStates(
                 activeSeries.study_instance_uid,
                 activeSeries.series_instance_uid,
               ).catch(() => []),
@@ -431,6 +470,7 @@ export function DicomWorkspace({
           seriesUid: activeSeries.series_instance_uid,
           frames: manifest,
           segmentations: segList,
+          presentationStates: gspsList,
         });
         const imageIds = prepareSeriesImageIds(
           window.location.origin,
@@ -1366,6 +1406,7 @@ export function DicomWorkspace({
     setShowTags(false);
     setShowHeaderInspector(false);
     setShowHistogram(false);
+    setShowGsps(false);
     setShowSimilar(true);
     setSimilarLoading(true);
     setSimilarError(null);
@@ -1392,6 +1433,7 @@ export function DicomWorkspace({
     setShowTags(false);
     setShowHeaderInspector(false);
     setShowHistogram(false);
+    setShowGsps(false);
     setShowMeasurements((prev) => !prev);
     syncMeasurements();
   };
@@ -1402,6 +1444,7 @@ export function DicomWorkspace({
     setShowTags(false);
     setShowHeaderInspector(false);
     setShowHistogram(false);
+    setShowGsps(false);
     setReportCopyStatus(null);
     setShowReports((prev) => !prev);
   };
@@ -1412,6 +1455,7 @@ export function DicomWorkspace({
     setShowReports(false);
     setShowHeaderInspector(false);
     setShowHistogram(false);
+    setShowGsps(false);
     setTagError(null);
     setTagStatus(null);
     setTagInteracted(false);
@@ -1424,6 +1468,7 @@ export function DicomWorkspace({
     setShowReports(false);
     setShowTags(false);
     setShowHistogram(false);
+    setShowGsps(false);
     setHeaderCopyStatus(null);
     setShowHeaderInspector((prev) => !prev);
   }, []);
@@ -1434,7 +1479,20 @@ export function DicomWorkspace({
     setShowReports(false);
     setShowTags(false);
     setShowHeaderInspector(false);
+    setShowGsps(false);
     setShowHistogram((prev) => !prev);
+  }, []);
+
+  const handleToggleGsps = useCallback(() => {
+    setShowSimilar(false);
+    setShowMeasurements(false);
+    setShowReports(false);
+    setShowTags(false);
+    setShowHeaderInspector(false);
+    setShowHistogram(false);
+    setGspsError(null);
+    setGspsStatus(null);
+    setShowGsps((prev) => !prev);
   }, []);
 
   useEffect(() => {
@@ -1771,6 +1829,11 @@ export function DicomWorkspace({
       return;
     }
     setPresetId('auto');
+    setActiveGspsId(null);
+    setGspsInverted(false);
+    setGspsRotationDeg(0);
+    setGspsFlipH(false);
+    setActiveGspsAnnotations([]);
     for (const vpId of viewportIdsRef.current) {
       const vp = engineRef.current.getViewport(vpId) as
         | Types.IStackViewport
@@ -1778,8 +1841,14 @@ export function DicomWorkspace({
         | undefined;
       vp?.resetCamera();
       vp?.resetProperties();
+      try {
+        vp?.setViewPresentation?.({ rotation: 0, flipHorizontal: false });
+      } catch {
+        // ignore on mock viewports without full presentation state support
+      }
       if (vpId === 'COMPARE_RIGHT' && compareSeries) {
         vp?.setProperties({
+          invert: false,
           voiRange: computeVoiRange(
             compareSeries.window_center_default,
             compareSeries.window_width_default,
@@ -1787,6 +1856,7 @@ export function DicomWorkspace({
         });
       } else if (series) {
         vp?.setProperties({
+          invert: false,
           voiRange: computeVoiRange(
             series.window_center_default,
             series.window_width_default,
@@ -1796,6 +1866,56 @@ export function DicomWorkspace({
       vp?.render();
     }
   }, [series, compareSeries, viewMode, vrPreset]);
+
+  const applyPresentationTransforms = useCallback(
+    (
+      wc: number | null | undefined,
+      ww: number | null | undefined,
+      invert: boolean,
+      rotationDeg: number,
+      flipH: boolean,
+    ) => {
+      if (!series) return;
+      const effWc = wc ?? series.window_center_default;
+      const effWw = ww ?? series.window_width_default;
+      const voiRange = computeVoiRange(effWc, effWw);
+      if (!engineRef.current) return;
+      for (const vpId of viewportIdsRef.current) {
+        const vp = engineRef.current.getViewport(vpId) as
+          | Types.IStackViewport
+          | Types.IVolumeViewport
+          | undefined;
+        if (!vp) continue;
+        try {
+          vp.setProperties({ voiRange, invert });
+          vp.setViewPresentation?.({ rotation: rotationDeg, flipHorizontal: flipH });
+          vp.render();
+        } catch {
+          // ignore on mock WebGL viewports
+        }
+      }
+    },
+    [series],
+  );
+
+  const handleApplyGsps = useCallback(
+    (ps: GspsSummary) => {
+      setActiveGspsId(ps.pr_sop_instance_uid);
+      setGspsInverted(ps.invert);
+      setGspsRotationDeg(ps.rotation_deg);
+      setGspsFlipH(ps.horizontal_flip);
+      setActiveGspsAnnotations(ps.text_annotations);
+      applyPresentationTransforms(
+        ps.window_center,
+        ps.window_width,
+        ps.invert,
+        ps.rotation_deg,
+        ps.horizontal_flip,
+      );
+      setGspsStatus(`Applied GSPS "${ps.label}"`);
+    },
+    [applyPresentationTransforms],
+  );
 
   useEffect(() => {
     const pendingId = pendingWindowPresetRef.current;
@@ -2050,7 +2170,8 @@ export function DicomWorkspace({
             showReports ||
             showTags ||
             showHeaderInspector ||
-            showHistogram,
+            showHistogram ||
+            showGsps,
           presetCount: activePresets.length,
           canCine: frames.length > 1,
         },
@@ -2066,6 +2187,7 @@ export function DicomWorkspace({
           setShowTags(false);
           setShowHeaderInspector(false);
           setShowHistogram(false);
+          setShowGsps(false);
           break;
         case 'sliceDelta': {
           setCinePlaying(false);
@@ -2120,6 +2242,7 @@ export function DicomWorkspace({
     showTags,
     showHeaderInspector,
     showHistogram,
+    showGsps,
     activePresets,
     sliceIndex,
     frames.length,
@@ -2141,6 +2264,53 @@ export function DicomWorkspace({
             populate Lance v2.2 datasets and launch the Cornerstone3D viewer.
           </p>
         </div>
+      </section>
+    );
+  }
+
+  if (series.modality === 'PR') {
+    let parsedPr: GspsSummary | null = null;
+    try {
+      const rawPr = series.sr_text.split('\n---\n')[0]?.trim();
+      if (rawPr?.startsWith('{')) {
+        parsedPr = JSON.parse(rawPr) as GspsSummary;
+      }
+    } catch {
+      parsedPr = null;
+    }
+    return (
+      <section className="sr-report-card" aria-label="Presentation State">
+        <h2>{parsedPr ? `GSPS: ${parsedPr.label}` : series.series_description}</h2>
+        <p>
+          <strong>Patient:</strong> {series.patient_name} ({series.patient_id}) ·{' '}
+          <strong>Study:</strong> {series.study_description}
+        </p>
+        {parsedPr ? (
+          <pre className="sr-report-pre">
+            {[
+              `Description: ${parsedPr.description}`,
+              `LUT Shape: ${parsedPr.invert ? 'INVERSE' : 'IDENTITY'}`,
+              `Rotation: ${parsedPr.rotation_deg}° · Flip Horizontal: ${parsedPr.horizontal_flip ? 'Y' : 'N'}`,
+              parsedPr.window_center != null && parsedPr.window_width != null
+                ? `Softcopy VOI LUT: L:${parsedPr.window_center} / W:${parsedPr.window_width}`
+                : 'Softcopy VOI LUT: Series default',
+              parsedPr.text_annotations.length > 0
+                ? `Annotations: ${parsedPr.text_annotations.map((a) => a.text).join('; ')}`
+                : 'Annotations: None',
+            ].join('\n')}
+          </pre>
+        ) : (
+          <pre className="sr-report-pre">{series.sr_text || 'Grayscale Softcopy Presentation State (PR)'}</pre>
+        )}
+        {volumetricSibling && (
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => onSelectSeries(volumetricSibling)}
+          >
+            Open Paired {volumetricSibling.modality} Volume ({volumetricSibling.frame_count} slices)
+          </button>
+        )}
       </section>
     );
   }
@@ -2170,6 +2340,65 @@ export function DicomWorkspace({
   const activePreset = activePresets.find((p) => p.id === presetId);
   const hudWc = activePreset?.wc ?? series.window_center_default;
   const hudWw = activePreset?.ww ?? series.window_width_default;
+
+  const handleSaveGsps = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!series || gspsSaving) return;
+    const cleanLabel = gspsLabel.trim();
+    if (!cleanLabel) {
+      setGspsError('Enter a presentation state label (1-16 chars).');
+      return;
+    }
+    setGspsSaving(true);
+    setGspsError(null);
+    setGspsStatus(null);
+    try {
+      const cleanNote = gspsNote.trim();
+      const created = await createSeriesPresentationState(
+        series.study_instance_uid,
+        series.series_instance_uid,
+        {
+          label: cleanLabel,
+          description: gspsDesc.trim() || undefined,
+          window_center: hudWc,
+          window_width: hudWw,
+          invert: gspsInverted,
+          rotation_deg: gspsRotationDeg,
+          horizontal_flip: gspsFlipH,
+          referenced_sop_instance_uids: activeFrame?.sop_instance_uid
+            ? [activeFrame.sop_instance_uid]
+            : [],
+          text_annotations: cleanNote
+            ? [
+                {
+                  text: cleanNote,
+                  anchor_x: 0.5,
+                  anchor_y: 0.14,
+                },
+              ]
+            : [],
+          deidentify: deidentifyEnabled ? true : undefined,
+        },
+      );
+      setSeriesData((prev) => ({
+        ...prev,
+        presentationStates: [
+          ...prev.presentationStates.filter(
+            (p) => p.pr_sop_instance_uid !== created.summary.pr_sop_instance_uid,
+          ),
+          created.summary,
+        ],
+      }));
+      handleApplyGsps(created.summary);
+      setGspsNote('');
+      setGspsStatus(`Saved GSPS "${created.summary.label}" to Lance.`);
+      await onCatalogUpdated?.();
+    } catch (err) {
+      setGspsError(err instanceof Error ? err.message : 'Failed to save presentation state');
+    } finally {
+      setGspsSaving(false);
+    }
+  };
 
   return (
     <>
@@ -2318,6 +2547,14 @@ export function DicomWorkspace({
               Reports ({srSiblingSeries.length})
             </button>
           )}
+          <button
+            type="button"
+            className="btn"
+            aria-expanded={showGsps}
+            onClick={handleToggleGsps}
+          >
+            {presentationStates.length > 0 ? `GSPS (${presentationStates.length})` : 'GSPS'}
+          </button>
           <button
             type="button"
             className="btn"
@@ -2638,6 +2875,26 @@ export function DicomWorkspace({
                   )}
                 </>
               )}
+              {activeGspsAnnotations.length > 0 && (
+                <div
+                  className="gsps-overlay-layer"
+                  aria-label="GSPS text annotations"
+                >
+                  {activeGspsAnnotations.map((ann, idx) => {
+                    const leftPct = ((ann.anchor_x ?? 0.5) * 100).toFixed(1);
+                    const topPct = ((ann.anchor_y ?? 0.14) * 100).toFixed(1);
+                    return (
+                      <span
+                        key={`${ann.text}-${idx}`}
+                        className="gsps-overlay-label"
+                        style={{ left: `${leftPct}%`, top: `${topPct}%` }}
+                      >
+                        {ann.text}
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
               <div className="viewport-hud">
                 {series.modality} · {series.rows}×{series.columns} · Slice {sliceIndex + 1}/
                 {Math.max(frames.length, series.frame_count)}
@@ -2656,6 +2913,26 @@ export function DicomWorkspace({
                 aria-label="Primary Comparison Viewport"
                 onContextMenu={(e) => e.preventDefault()}
               />
+              {activeGspsAnnotations.length > 0 && (
+                <div
+                  className="gsps-overlay-layer"
+                  aria-label="GSPS text annotations"
+                >
+                  {activeGspsAnnotations.map((ann, idx) => {
+                    const leftPct = ((ann.anchor_x ?? 0.5) * 100).toFixed(1);
+                    const topPct = ((ann.anchor_y ?? 0.14) * 100).toFixed(1);
+                    return (
+                      <span
+                        key={`${ann.text}-${idx}`}
+                        className="gsps-overlay-label"
+                        style={{ left: `${leftPct}%`, top: `${topPct}%` }}
+                      >
+                        {ann.text}
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
               <div className="viewport-hud">
                 Primary: {series.modality} · {series.series_description} · Slice {sliceIndex + 1}/
                 {Math.max(frames.length, series.frame_count)}
@@ -2671,6 +2948,26 @@ export function DicomWorkspace({
                 aria-label="Secondary Comparison Viewport"
                 onContextMenu={(e) => e.preventDefault()}
               />
+              {activeGspsAnnotations.length > 0 && (
+                <div
+                  className="gsps-overlay-layer"
+                  aria-label="GSPS text annotations"
+                >
+                  {activeGspsAnnotations.map((ann, idx) => {
+                    const leftPct = ((ann.anchor_x ?? 0.5) * 100).toFixed(1);
+                    const topPct = ((ann.anchor_y ?? 0.14) * 100).toFixed(1);
+                    return (
+                      <span
+                        key={`${ann.text}-${idx}`}
+                        className="gsps-overlay-label"
+                        style={{ left: `${leftPct}%`, top: `${topPct}%` }}
+                      >
+                        {ann.text}
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
               <div className="viewport-hud">
                 Secondary: {compareSeries?.modality ?? 'CMP'} ·{' '}
                 {compareSeries?.series_description ?? ''} · Slice {compareSliceIndex + 1}/
@@ -2695,6 +2992,26 @@ export function DicomWorkspace({
                 aria-label="3D Volume Rendering Viewport"
                 onContextMenu={(e) => e.preventDefault()}
               />
+              {activeGspsAnnotations.length > 0 && (
+                <div
+                  className="gsps-overlay-layer"
+                  aria-label="GSPS text annotations"
+                >
+                  {activeGspsAnnotations.map((ann, idx) => {
+                    const leftPct = ((ann.anchor_x ?? 0.5) * 100).toFixed(1);
+                    const topPct = ((ann.anchor_y ?? 0.14) * 100).toFixed(1);
+                    return (
+                      <span
+                        key={`${ann.text}-${idx}`}
+                        className="gsps-overlay-label"
+                        style={{ left: `${leftPct}%`, top: `${topPct}%` }}
+                      >
+                        {ann.text}
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
               <div className="viewport-hud">
                 3D VR · {getVolume3dPresetLabel(vrPreset)} ({vrPreset}) · Trackball Rotate
               </div>
@@ -2717,6 +3034,26 @@ export function DicomWorkspace({
                   data-testid="mpr-seg-overlay-axial"
                   aria-hidden="true"
                 />
+              )}
+              {activeGspsAnnotations.length > 0 && (
+                <div
+                  className="gsps-overlay-layer"
+                  aria-label="GSPS text annotations"
+                >
+                  {activeGspsAnnotations.map((ann, idx) => {
+                    const leftPct = ((ann.anchor_x ?? 0.5) * 100).toFixed(1);
+                    const topPct = ((ann.anchor_y ?? 0.14) * 100).toFixed(1);
+                    return (
+                      <span
+                        key={`${ann.text}-${idx}`}
+                        className="gsps-overlay-label"
+                        style={{ left: `${leftPct}%`, top: `${topPct}%` }}
+                      >
+                        {ann.text}
+                      </span>
+                    );
+                  })}
+                </div>
               )}
               <div className="viewport-hud">
                 Axial
@@ -2742,6 +3079,26 @@ export function DicomWorkspace({
                   aria-hidden="true"
                 />
               )}
+              {activeGspsAnnotations.length > 0 && (
+                <div
+                  className="gsps-overlay-layer"
+                  aria-label="GSPS text annotations"
+                >
+                  {activeGspsAnnotations.map((ann, idx) => {
+                    const leftPct = ((ann.anchor_x ?? 0.5) * 100).toFixed(1);
+                    const topPct = ((ann.anchor_y ?? 0.14) * 100).toFixed(1);
+                    return (
+                      <span
+                        key={`${ann.text}-${idx}`}
+                        className="gsps-overlay-label"
+                        style={{ left: `${leftPct}%`, top: `${topPct}%` }}
+                      >
+                        {ann.text}
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
               <div className="viewport-hud">Sagittal</div>
             </div>
             <div className="viewport-cell">
@@ -2759,6 +3116,26 @@ export function DicomWorkspace({
                   data-testid="mpr-seg-overlay-coronal"
                   aria-hidden="true"
                 />
+              )}
+              {activeGspsAnnotations.length > 0 && (
+                <div
+                  className="gsps-overlay-layer"
+                  aria-label="GSPS text annotations"
+                >
+                  {activeGspsAnnotations.map((ann, idx) => {
+                    const leftPct = ((ann.anchor_x ?? 0.5) * 100).toFixed(1);
+                    const topPct = ((ann.anchor_y ?? 0.14) * 100).toFixed(1);
+                    return (
+                      <span
+                        key={`${ann.text}-${idx}`}
+                        className="gsps-overlay-label"
+                        style={{ left: `${leftPct}%`, top: `${topPct}%` }}
+                      >
+                        {ann.text}
+                      </span>
+                    );
+                  })}
+                </div>
               )}
               <div className="viewport-hud">Coronal</div>
             </div>
@@ -2971,6 +3348,168 @@ export function DicomWorkspace({
             </div>
           </aside>
         )}
+        {showGsps && (
+          <aside className="similar-panel scroller gsps-drawer" aria-label="GSPS Presentation States">
+            <div className="similar-panel-header">
+              <h2 className="similar-panel-title">GSPS Presentation States</h2>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setShowGsps(false)}
+              >
+                Close
+              </button>
+            </div>
+            <p className="similar-panel-sub">
+              DICOM PS3.3 Softcopy Presentation States (W/L, LUT invert, rotation, flip &amp; graphic text).
+            </p>
+            {gspsStatus && (
+              <div role="status" aria-live="polite" className="similar-status">
+                {gspsStatus}
+              </div>
+            )}
+            {gspsError && (
+              <div role="alert" className="tag-error-msg">
+                {gspsError}
+              </div>
+            )}
+            {presentationStates.length === 0 ? (
+              <p className="similar-status">No GSPS presentation states saved for this series yet.</p>
+            ) : (
+              <ul className="gsps-list">
+                {presentationStates.map((ps) => {
+                  const isActive = activeGspsId === ps.pr_sop_instance_uid;
+                  return (
+                    <li
+                      key={ps.pr_sop_instance_uid}
+                      className={isActive ? 'gsps-item is-active' : 'gsps-item'}
+                    >
+                      <div className="gsps-item-head">
+                        <strong>{ps.label}</strong>
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => handleApplyGsps(ps)}
+                        >
+                          {isActive ? 'Applied' : 'Apply'}
+                        </button>
+                      </div>
+                      <div className="similar-panel-sub">
+                        {ps.window_center != null && ps.window_width != null
+                          ? `L:${ps.window_center} W:${ps.window_width}`
+                          : 'Default W/L'}{' '}
+                        · {ps.invert ? 'INVERSE' : 'IDENTITY'} · {ps.rotation_deg}°
+                        {ps.horizontal_flip ? ' · Flip H' : ''}
+                        {ps.text_annotations.length > 0
+                          ? ` · ${ps.text_annotations.length} note(s)`
+                          : ''}
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+
+            <form className="tag-form" method="POST" onSubmit={(e) => void handleSaveGsps(e)}>
+              <h3 className="similar-panel-title">Save Current View as GSPS</h3>
+              <div className="field-group">
+                <label htmlFor="gsps-label-input" className="similar-panel-sub">
+                  Label (CS, 1–16 chars)
+                </label>
+                <input
+                  id="gsps-label-input"
+                  name="gsps_label"
+                  type="text"
+                  maxLength={16}
+                  className="measurement-input"
+                  value={gspsLabel}
+                  onChange={(e) => setGspsLabel(e.target.value)}
+                />
+              </div>
+              <div className="field-group">
+                <label htmlFor="gsps-desc-input" className="similar-panel-sub">
+                  Description
+                </label>
+                <input
+                  id="gsps-desc-input"
+                  name="gsps_description"
+                  type="text"
+                  className="measurement-input"
+                  placeholder="Optional description"
+                  value={gspsDesc}
+                  onChange={(e) => setGspsDesc(e.target.value)}
+                />
+              </div>
+              <div className="field-group">
+                <label htmlFor="gsps-note-input" className="similar-panel-sub">
+                  Overlay Text Note
+                </label>
+                <input
+                  id="gsps-note-input"
+                  name="gsps_note"
+                  type="text"
+                  className="measurement-input"
+                  placeholder="Optional graphic annotation"
+                  value={gspsNote}
+                  onChange={(e) => setGspsNote(e.target.value)}
+                />
+              </div>
+              <label className="gsps-checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={gspsInverted}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setGspsInverted(next);
+                    applyPresentationTransforms(hudWc, hudWw, next, gspsRotationDeg, gspsFlipH);
+                  }}
+                />
+                <span>Invert Grayscale LUT (INVERSE)</span>
+              </label>
+              <label className="gsps-checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={gspsFlipH}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setGspsFlipH(next);
+                    applyPresentationTransforms(hudWc, hudWw, gspsInverted, gspsRotationDeg, next);
+                  }}
+                />
+                <span>Flip Horizontal</span>
+              </label>
+              <div className="field-group">
+                <label htmlFor="gsps-rotation-select" className="similar-panel-sub">
+                  Rotation
+                </label>
+                <select
+                  id="gsps-rotation-select"
+                  className="measurement-input"
+                  value={gspsRotationDeg}
+                  onChange={(e) => {
+                    const next = Number(e.target.value);
+                    setGspsRotationDeg(next);
+                    applyPresentationTransforms(hudWc, hudWw, gspsInverted, next, gspsFlipH);
+                  }}
+                >
+                  <option value={0}>0°</option>
+                  <option value={90}>90°</option>
+                  <option value={180}>180°</option>
+                  <option value={270}>270°</option>
+                </select>
+              </div>
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={!canAnnotate || gspsSaving}
+                title={!canAnnotate ? 'Requires annotate or admin role' : undefined}
+              >
+                {gspsSaving ? 'Saving GSPS...' : 'Save GSPS'}
+              </button>
+            </form>
+          </aside>
+        )}
+
         {showTags && (
           <aside className="similar-panel scroller" aria-label="Cohort Tags">
             <div className="similar-panel-header">

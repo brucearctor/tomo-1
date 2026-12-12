@@ -32,6 +32,7 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::dicom_ingest::IngestedSeries;
 use crate::embedding::{rrf_fuse, EmbedError, Embedder, LocalMultimodalEmbedder};
+use crate::gsps::{parse_gsps_from_dicom_json, GspsSummary};
 use crate::nifti::NiftiSliceInput;
 use crate::part10::InstanceReconstructionInput;
 use crate::schema::{
@@ -355,6 +356,7 @@ pub struct ResolvedFrameHandle {
     pub columns: i32,
     pub samples_per_pixel: i32,
     pub bits_allocated: i32,
+    pub pixel_representation: i32,
 }
 
 /// Resolved Lance instance handle grouping per-frame row IDs for WADO-RS Part-10 / DIMSE `C-GET`.
@@ -2471,6 +2473,7 @@ impl DicomLanceStore {
             "columns",
             "samples_per_pixel",
             "bits_allocated",
+            "pixel_representation",
         ])?;
         scanner.with_row_id();
         scanner.filter(&format!(
@@ -2478,7 +2481,7 @@ impl DicomLanceStore {
         ))?;
 
         let batches: Vec<RecordBatch> = scanner.try_into_stream().await?.try_collect().await?;
-        let mut by_frame: HashMap<i32, (u64, String, i32, i32, i32, i32)> = HashMap::new();
+        let mut by_frame: HashMap<i32, ResolvedFrameHandle> = HashMap::new();
         for batch in batches {
             let row_ids = batch[ROW_ID].as_primitive::<UInt64Type>();
             let fnums = batch["frame_number"].as_primitive::<Int32Type>();
@@ -2487,36 +2490,31 @@ impl DicomLanceStore {
             let cols_col = batch["columns"].as_primitive::<Int32Type>();
             let spp_col = batch["samples_per_pixel"].as_primitive::<Int32Type>();
             let bits_col = batch["bits_allocated"].as_primitive::<Int32Type>();
+            let rep_col = batch["pixel_representation"].as_primitive::<Int32Type>();
             for i in 0..batch.num_rows() {
+                let fnum = fnums.value(i);
                 by_frame.insert(
-                    fnums.value(i),
-                    (
-                        row_ids.value(i),
-                        tses.value(i).to_string(),
-                        rows_col.value(i),
-                        cols_col.value(i),
-                        spp_col.value(i),
-                        bits_col.value(i),
-                    ),
+                    fnum,
+                    ResolvedFrameHandle {
+                        frame_number: fnum,
+                        row_id: row_ids.value(i),
+                        transfer_syntax_uid: tses.value(i).to_string(),
+                        rows: rows_col.value(i),
+                        columns: cols_col.value(i),
+                        samples_per_pixel: spp_col.value(i),
+                        bits_allocated: bits_col.value(i),
+                        pixel_representation: rep_col.value(i),
+                    },
                 );
             }
         }
 
         let mut handles = Vec::with_capacity(frame_numbers.len());
         for &fnum in frame_numbers {
-            let (rid, ts_uid, rows_i, cols_i, spp_i, bits_i) =
-                by_frame.get(&fnum).ok_or_else(|| {
-                    StoreError::NotFound(format!("frame {fnum} not found for {sop_uid}"))
-                })?;
-            handles.push(ResolvedFrameHandle {
-                frame_number: fnum,
-                row_id: *rid,
-                transfer_syntax_uid: ts_uid.clone(),
-                rows: *rows_i,
-                columns: *cols_i,
-                samples_per_pixel: *spp_i,
-                bits_allocated: *bits_i,
-            });
+            let handle = by_frame.get(&fnum).cloned().ok_or_else(|| {
+                StoreError::NotFound(format!("frame {fnum} not found for {sop_uid}"))
+            })?;
+            handles.push(handle);
         }
 
         Ok((dataset, handles))
@@ -3223,6 +3221,73 @@ impl DicomLanceStore {
             a.seg_series_instance_uid
                 .cmp(&b.seg_series_instance_uid)
                 .then_with(|| a.seg_sop_instance_uid.cmp(&b.seg_sop_instance_uid))
+        });
+        Ok(out)
+    }
+
+    pub async fn get_series_presentation_states(
+        &self,
+        study_uid: &str,
+        referenced_series_uid: &str,
+    ) -> Result<Vec<GspsSummary>, StoreError> {
+        let safe_study = validate_sql_literal(study_uid, "study_instance_uid")?;
+        let safe_ref_series = validate_sql_literal(referenced_series_uid, "series_instance_uid")?;
+
+        let Some(series_ds) = self.get_series_dataset().await? else {
+            return Ok(Vec::new());
+        };
+
+        let mut s_scan = series_ds.scan();
+        s_scan.project(&["series_instance_uid", "series_description", "sr_text"])?;
+        s_scan.filter(&format!(
+            "study_instance_uid = '{safe_study}' AND modality = 'PR'"
+        ))?;
+        let s_batches: Vec<RecordBatch> = s_scan.try_into_stream().await?.try_collect().await?;
+
+        let mut out = Vec::new();
+        for batch in s_batches {
+            let suids = batch["series_instance_uid"].as_string::<i32>();
+            let descs = batch["series_description"].as_string::<i32>();
+            let sr_texts = batch["sr_text"].as_string::<i32>();
+            for i in 0..batch.num_rows() {
+                let pr_series_uid = suids.value(i).to_string();
+                let series_desc = descs.value(i).to_string();
+                let raw_text = sr_texts.value(i);
+                for part in raw_text.split("\n---\n") {
+                    let trimmed = part.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let parsed = serde_json::from_str::<GspsSummary>(trimmed).ok().or_else(|| {
+                        serde_json::from_str::<serde_json::Value>(trimmed)
+                            .ok()
+                            .and_then(|v| {
+                                parse_gsps_from_dicom_json(
+                                    &pr_series_uid,
+                                    &pr_series_uid,
+                                    &safe_study,
+                                    &series_desc,
+                                    &v,
+                                )
+                            })
+                    });
+                    if let Some(summary) = parsed {
+                        let matches_series = summary
+                            .referenced_series_uid
+                            .as_deref()
+                            .is_none_or(|r| r == safe_ref_series);
+                        if matches_series {
+                            out.push(summary);
+                        }
+                    }
+                }
+            }
+        }
+
+        out.sort_by(|a, b| {
+            a.pr_series_instance_uid
+                .cmp(&b.pr_series_instance_uid)
+                .then_with(|| a.pr_sop_instance_uid.cmp(&b.pr_sop_instance_uid))
         });
         Ok(out)
     }

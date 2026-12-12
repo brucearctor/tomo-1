@@ -322,6 +322,14 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
       }),
     );
 
+    await page.route('**/api/studies/**/presentation-states', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ presentation_states: [] }),
+      }),
+    );
+
     await page.route('**/api/studies/**/similar**', (route) =>
       route.fulfill({
         status: 200,
@@ -2145,6 +2153,46 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
       }),
     );
 
+    const savedGspsStates: Array<Record<string, unknown>> = [];
+    await page.route('**/api/studies/*/series/*/presentation-states', async (route) => {
+      if (route.request().method() === 'POST') {
+        const body = route.request().postDataJSON() as Record<string, unknown>;
+        const summary = {
+          pr_series_instance_uid: `${CINE_STUDY}.900`,
+          pr_sop_instance_uid: `${CINE_STUDY}.900.1`,
+          referenced_study_uid: CINE_STUDY,
+          referenced_series_uid: CINE_SERIES,
+          referenced_sop_instance_uids: [`${CINE_SERIES}.1`],
+          label: String(body.label ?? 'CLINICAL_VIEW').toUpperCase(),
+          description: String(body.description ?? 'GSPS preset'),
+          creator_name: 'Tomo^Viewer',
+          creation_date: '20261212',
+          window_center: body.window_center ?? -600,
+          window_width: body.window_width ?? 1500,
+          invert: Boolean(body.invert),
+          rotation_deg: Number(body.rotation_deg ?? 0),
+          horizontal_flip: Boolean(body.horizontal_flip),
+          text_annotations: Array.isArray(body.text_annotations) ? body.text_annotations : [],
+        };
+        savedGspsStates.push(summary);
+        return route.fulfill({
+          status: 201,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            pr_series_instance_uid: summary.pr_series_instance_uid,
+            pr_sop_instance_uid: summary.pr_sop_instance_uid,
+            summary,
+            ingested_instances: 1,
+          }),
+        });
+      }
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ presentation_states: savedGspsStates }),
+      });
+    });
+
     await page.route('**/api/deid/preview', (route) =>
       route.fulfill({
         status: 200,
@@ -2300,6 +2348,25 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
       .analyze();
     expect(inferenceA11y.violations).toEqual([]);
     await inferenceDialog.getByRole('button', { name: 'Close' }).click();
+
+    // 8. DICOM GSPS Presentation States drawer + overlay note + Axe WCAG 2.2 AA
+    await page.getByRole('button', { name: /^GSPS/i }).click();
+    const gspsPanel = page.getByRole('complementary', { name: 'GSPS Presentation States' });
+    await expect(gspsPanel).toBeVisible();
+    await gspsPanel.locator('#gsps-label-input').fill('NODULE_QA');
+    await gspsPanel.locator('#gsps-note-input').fill('RUL apical focus');
+    await gspsPanel.getByLabel('Invert Grayscale LUT (INVERSE)').check();
+    await gspsPanel.locator('#gsps-rotation-select').selectOption('90');
+    await gspsPanel.getByRole('button', { name: 'Save GSPS' }).click();
+    await expect(gspsPanel.getByText(/Saved GSPS "NODULE_QA"/i)).toBeVisible();
+    await expect(gspsPanel.getByRole('button', { name: 'Applied' })).toBeVisible();
+    await expect(page.getByLabel('GSPS text annotations')).toContainText('RUL apical focus');
+    const gspsA11y = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+      .options({ rules: { 'target-size': { enabled: true } } })
+      .analyze();
+    expect(gspsA11y.violations).toEqual([]);
+    await gspsPanel.getByRole('button', { name: 'Close' }).click();
 
     const storageCounts = await page.evaluate(() => ({
       local: window.localStorage.length,

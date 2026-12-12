@@ -9818,3 +9818,296 @@ async fn test_v017_ai_inference_runner_seg_sr_and_worklist_completion() {
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn test_v017_gsps_fhir_task_sync_and_wado_jpeg_transcode() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_arc = Arc::new(DicomLanceStore::new(dir.path().to_path_buf()));
+    seed_phantoms_into_store(&store_arc).await.unwrap();
+
+    let cfg = ServerConfig {
+        read_tokens: vec!["t2-read".to_string()],
+        annotate_tokens: vec!["t2-ann".to_string()],
+        admin_tokens: vec!["t2-admin".to_string()],
+        ..Default::default()
+    };
+    let app = build_router_with_config(store_arc.clone(), None, cfg);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+
+    // 1. DICOM GSPS (PR) RBAC + POST create + GET round-trip + frames_ingested == 0
+    let gsps_url =
+        format!("http://{addr}/api/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/presentation-states");
+    let forbid_gsps = client
+        .post(&gsps_url)
+        .header("Authorization", "Bearer t2-read")
+        .json(&serde_json::json!({ "label": "READ_ONLY" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbid_gsps.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let create_gsps = client
+        .post(&gsps_url)
+        .header("Authorization", "Bearer t2-ann")
+        .json(&serde_json::json!({
+            "label": "nodule_focus",
+            "description": "Lung window + inverse + 90 deg",
+            "creator_name": "Reader^Bob",
+            "window_center": -600.0,
+            "window_width": 1500.0,
+            "invert": true,
+            "rotation_deg": 90,
+            "horizontal_flip": true,
+            "text_annotations": [{
+                "text": "RUL 8mm finding",
+                "anchor_x": 0.45,
+                "anchor_y": 0.25
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_gsps.status(), reqwest::StatusCode::CREATED);
+    let created_gsps: serde_json::Value = create_gsps.json().await.unwrap();
+    let pr_sop_uid = created_gsps["pr_sop_instance_uid"].as_str().unwrap();
+    assert_eq!(created_gsps["summary"]["label"], "NODULE_FOCUS");
+    assert_eq!(created_gsps["summary"]["invert"], true);
+    assert_eq!(created_gsps["summary"]["rotation_deg"], 90);
+    assert_eq!(created_gsps["summary"]["horizontal_flip"], true);
+    assert_eq!(created_gsps["ingested_instances"], 1);
+
+    let list_gsps = client
+        .get(&gsps_url)
+        .header("Authorization", "Bearer t2-read")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(list_gsps.status(), reqwest::StatusCode::OK);
+    let list_gsps_json: serde_json::Value = list_gsps.json().await.unwrap();
+    let states = list_gsps_json["presentation_states"].as_array().unwrap();
+    assert!(states.iter().any(|s| {
+        s["pr_sop_instance_uid"] == pr_sop_uid
+            && s["invert"] == true
+            && s["rotation_deg"] == 90
+            && s["horizontal_flip"] == true
+            && s["text_annotations"][0]["text"] == "RUL 8mm finding"
+    }));
+
+    // PR series must NOT appear as a FHIR DiagnosticReport
+    let dr_bundle: serde_json::Value = client
+        .get(format!("http://{addr}/fhir/DiagnosticReport"))
+        .header("Authorization", "Bearer t2-read")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    for entry in dr_bundle["entry"].as_array().unwrap() {
+        assert_ne!(entry["resource"]["id"], created_gsps["pr_series_instance_uid"]);
+    }
+
+    // 2. HL7 FHIR R4 CapabilityStatement + Task <-> UPS-RS bidirectional sync
+    let cap: serde_json::Value = client
+        .get(format!("http://{addr}/fhir/metadata"))
+        .header("Authorization", "Bearer t2-read")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(cap["rest"][0]["resource"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["type"] == "Task"));
+
+    let create_task = client
+        .post(format!("http://{addr}/fhir/Task"))
+        .header("Authorization", "Bearer t2-ann")
+        .header("Content-Type", "application/fhir+json")
+        .json(&serde_json::json!({
+            "resourceType": "Task",
+            "status": "requested",
+            "intent": "order",
+            "priority": "stat",
+            "code": { "text": "RADIOLOGY_QA" },
+            "description": "QA Chest CT Overread",
+            "focus": { "reference": format!("ImagingStudy/{CT_STUDY_UID}") },
+            "input": [{ "type": { "text": "SeriesInstanceUID" }, "valueString": CT_SERIES_UID }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_task.status(), reqwest::StatusCode::CREATED);
+    assert!(create_task.headers().get(header::LOCATION).is_some());
+    let task_json: serde_json::Value = create_task.json().await.unwrap();
+    let task_id = task_json["id"].as_str().unwrap().to_string();
+    assert_eq!(task_json["status"], "requested");
+    assert_eq!(task_json["priority"], "stat");
+
+    // Visible in UPS-RS search
+    let ups_list: serde_json::Value = client
+        .get(format!("http://{addr}/api/workitems?worklist_label=RADIOLOGY_QA"))
+        .header("Authorization", "Bearer t2-read")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(ups_list["workitems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w["workitem_uid"] == task_id && w["state"] == "SCHEDULED" && w["priority"] == "HIGH"));
+
+    // Invalid direct requested -> completed transition returns 409 OperationOutcome
+    let invalid_put = client
+        .put(format!("http://{addr}/fhir/Task/{task_id}"))
+        .header("Authorization", "Bearer t2-ann")
+        .json(&serde_json::json!({ "resourceType": "Task", "status": "completed" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid_put.status(), reqwest::StatusCode::CONFLICT);
+    let outcome: serde_json::Value = invalid_put.json().await.unwrap();
+    assert_eq!(outcome["resourceType"], "OperationOutcome");
+
+    // Claim (in-progress) then complete via FHIR PUT -> synchronized to UPS-RS COMPLETED
+    let claim_put = client
+        .put(format!("http://{addr}/fhir/Task/{task_id}"))
+        .header("Authorization", "Bearer t2-ann")
+        .json(&serde_json::json!({
+            "resourceType": "Task",
+            "status": "in-progress",
+            "owner": { "display": "radiologist-qa" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(claim_put.status(), reqwest::StatusCode::OK);
+    let claimed_json: serde_json::Value = claim_put.json().await.unwrap();
+    assert_eq!(claimed_json["status"], "in-progress");
+
+    let complete_put = client
+        .put(format!("http://{addr}/fhir/Task/{task_id}"))
+        .header("Authorization", "Bearer t2-ann")
+        .json(&serde_json::json!({
+            "resourceType": "Task",
+            "status": "completed",
+            "output": [{ "type": { "text": "ResultSummary" }, "valueString": "QA approved" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(complete_put.status(), reqwest::StatusCode::OK);
+    let completed_json: serde_json::Value = complete_put.json().await.unwrap();
+    assert_eq!(completed_json["status"], "completed");
+
+    let search_done: serde_json::Value = client
+        .get(format!(
+            "http://{addr}/fhir/Task?status=completed&focus=ImagingStudy/{CT_STUDY_UID}"
+        ))
+        .header("Authorization", "Bearer t2-read")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(search_done["resourceType"], "Bundle");
+    assert!(search_done["entry"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["resource"]["id"] == task_id));
+
+    // 3. WADO-RS JPEG Baseline (1.2.840.10008.1.2.4.50) transcoding + Range 406 guard
+    let manifest: serde_json::Value = client
+        .get(format!(
+            "http://{addr}/api/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/frames-manifest"
+        ))
+        .header("Authorization", "Bearer t2-read")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sop_uid = manifest["frames"][0]["sop_instance_uid"].as_str().unwrap();
+    let frames_url = format!(
+        "http://{addr}/dicomweb/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/instances/{sop_uid}/frames/1"
+    );
+
+    let jpg_res = client
+        .get(&frames_url)
+        .header("Authorization", "Bearer t2-read")
+        .header(
+            header::ACCEPT,
+            "multipart/related; type=\"image/jpeg\"; transfer-syntax=1.2.840.10008.1.2.4.50",
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(jpg_res.status(), reqwest::StatusCode::OK);
+    let jpg_ct = jpg_res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(jpg_ct.contains("type=\"image/jpeg\""), "ct={jpg_ct}");
+    let jpg_body = jpg_res.bytes().await.unwrap();
+    let body_text = String::from_utf8_lossy(&jpg_body);
+    assert!(body_text.contains("image/jpeg; transfer-syntax=1.2.840.10008.1.2.4.50"));
+    let jpg_payload = extract_multipart_part(&jpg_body, "dicom-lance-boundary");
+    assert!(jpg_payload.starts_with(&[0xFF, 0xD8]));
+    assert!(jpg_payload.windows(2).any(|w| w == [0xFF, 0xD9]));
+    assert_eq!(jpg_payload.len() % 2, 0);
+
+    let bad_range = client
+        .get(&frames_url)
+        .header("Authorization", "Bearer t2-read")
+        .header(header::ACCEPT, "multipart/related; type=\"image/jpeg\"")
+        .header(header::RANGE, "bytes=0-15")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_range.status(), reqwest::StatusCode::NOT_ACCEPTABLE);
+
+    // Verify GSPS Prometheus counter + OpenAPI documentation
+    let metrics_text = client
+        .get(format!("http://{addr}/metrics"))
+        .header("Authorization", "Bearer t2-read")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(metrics_text.contains("dicom_lance_gsps_created_total 1"));
+
+    let openapi: serde_json::Value = client
+        .get(format!("http://{addr}/api/openapi.json"))
+        .header("Authorization", "Bearer t2-read")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(openapi["paths"]["/api/studies/{study}/series/{series}/presentation-states"].is_object());
+    assert!(openapi["paths"]["/fhir/Task"].is_object());
+    assert!(openapi["paths"]["/fhir/Task/{id}"].is_object());
+
+    server_handle.abort();
+}

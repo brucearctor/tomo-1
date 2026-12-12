@@ -460,7 +460,10 @@ impl UpsWorklist {
 
         let now = now_unix_secs();
         for ser in series_rows {
-            if ser.modality.eq_ignore_ascii_case("SR") || ser.modality.eq_ignore_ascii_case("SEG") {
+            if ser.modality.eq_ignore_ascii_case("SR")
+                || ser.modality.eq_ignore_ascii_case("SEG")
+                || ser.modality.eq_ignore_ascii_case("PR")
+            {
                 continue;
             }
             let already_open = guard.values().any(|existing| {

@@ -294,6 +294,14 @@ pub fn build_openapi_spec() -> Value {
     );
     add_path(
         &mut paths,
+        "/api/studies/{study}/series/{series}/presentation-states",
+        json!({
+            "get": op("List paired DICOM GSPS (PR) softcopy presentation states for a series", "read", &["Studies"], None),
+            "post": op("Create and ingest a DICOM GSPS (PR) Part-10 presentation state (W/L, LUT invert, rotation, flip, text annotations)", "annotate", &["Studies"], None)
+        }),
+    );
+    add_path(
+        &mut paths,
         "/api/studies/{study}/series/{series}/nifti",
         json!({
             "get": op(
@@ -603,7 +611,7 @@ pub fn build_openapi_spec() -> Value {
     add_path(
         &mut paths,
         "/fhir/metadata",
-        json!({ "get": op("HL7 FHIR R4 CapabilityStatement for ImagingStudy & DiagnosticReport bridge", "read", &["FHIR R4"], None) }),
+        json!({ "get": op("HL7 FHIR R4 CapabilityStatement for ImagingStudy, DiagnosticReport & bidirectional Task bridge", "read", &["FHIR R4"], None) }),
     );
     add_path(
         &mut paths,
@@ -656,6 +664,42 @@ pub fn build_openapi_spec() -> Value {
         &mut paths,
         "/fhir/DiagnosticReport/{id}",
         json!({ "get": op("HL7 FHIR R4 read DiagnosticReport resource by SR SeriesInstanceUID or StudyInstanceUID", "read", &["FHIR R4"], None) }),
+    );
+    add_path(
+        &mut paths,
+        "/fhir/Task",
+        json!({
+            "get": op(
+                "HL7 FHIR R4 search Task resources backed by UPS-RS worklist",
+                "read",
+                &["FHIR R4"],
+                Some(json!({
+                    "parameters": [
+                        { "name": "status", "in": "query", "required": false, "schema": { "type": "string" } },
+                        { "name": "priority", "in": "query", "required": false, "schema": { "type": "string" } },
+                        { "name": "patient", "in": "query", "required": false, "schema": { "type": "string" } },
+                        { "name": "focus", "in": "query", "required": false, "schema": { "type": "string" } },
+                        { "name": "code", "in": "query", "required": false, "schema": { "type": "string" } },
+                        { "name": "_count", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 200 } },
+                        { "name": "_offset", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0 } }
+                    ]
+                })),
+            ),
+            "post": op(
+                "HL7 FHIR R4 create Task synchronized with a new UPS-RS workitem",
+                "annotate",
+                &["FHIR R4"],
+                None,
+            )
+        }),
+    );
+    add_path(
+        &mut paths,
+        "/fhir/Task/{id}",
+        json!({
+            "get": op("HL7 FHIR R4 read Task resource by UPS Workitem UID", "read", &["FHIR R4"], None),
+            "put": op("HL7 FHIR R4 update Task state/owner/output synchronized to UPS-RS", "annotate", &["FHIR R4"], None)
+        }),
     );
     add_path(
         &mut paths,

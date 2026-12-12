@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Path as AxumPath, Query, State};
 use axum::http::header::{
-    ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, RANGE, VARY,
+    ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, LOCATION, RANGE, VARY,
     WWW_AUTHENTICATE,
 };
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
@@ -35,7 +35,7 @@ pub use crate::auth::{
 };
 
 use crate::codecs::{
-    negotiate_wado_accept, transcode_frame_bytes_for_wado, validate_wado_transcode_params,
+    negotiate_wado_accept, transcode_frame_bytes_for_wado_with_rep, validate_wado_transcode_params,
     NegotiatedTransferSyntax, SUPPORTED_WADO_TRANSFER_SYNTAXES,
 };
 use crate::deid::{DeidConfig, DeidDateStrategy, DeidPolicyFile, DeidProfile};
@@ -49,9 +49,12 @@ use crate::export::{
     format_series_cohort_csv, format_series_cohort_parquet, negotiate_cohort_format, CohortFormat,
 };
 use crate::fhir::{
-    build_capability_statement, build_diagnostic_report, build_imaging_study,
-    build_searchset_bundle, fhir_operation_outcome, match_fhir_date_param, FHIR_JSON_CONTENT_TYPE,
+    build_capability_statement, build_diagnostic_report, build_fhir_task, build_imaging_study,
+    build_searchset_bundle, fhir_operation_outcome, fhir_priority_to_ups, fhir_task_status_to_ups,
+    match_fhir_date_param, parse_fhir_task_create, parse_fhir_task_update,
+    FHIR_JSON_CONTENT_TYPE,
 };
+use crate::gsps::{build_gsps_part10, CreateGspsRequest};
 use crate::inference::{
     available_models, execute_inference, mask_u8_to_decoded_nifti, InferenceConfig,
     InferenceError, InferenceRequest, MODEL_RADIOMICS_QC,
@@ -91,8 +94,8 @@ use crate::sr::{
 use crate::store::{
     validate_cohort_tag, validate_sql_literal, DicomLanceStore, IngestReport, MaintenanceOptions,
     ProgressCallback, ReembedOptions, RenderedFrameBlob, ResolvedFrameHandle,
-    ResolvedInstanceHandle, RetentionPolicy, SearchFilters, SearchMode, SeriesKey, StoreError,
-    StoreStats, StudySummary,
+    ResolvedInstanceHandle, RetentionPolicy, SearchFilters, SearchMode, SeriesKey, SeriesSummary,
+    StoreError, StoreStats, StudySummary,
 };
 use crate::ups::{
     parse_create_ups_payload, parse_ups_state_change_payload, workitem_to_dicom_json,
@@ -754,6 +757,10 @@ pub fn build_router_with_metrics_jobs_audit_and_webhooks(
             get(get_series_segmentations),
         )
         .route(
+            "/api/studies/{study}/series/{series}/presentation-states",
+            get(get_series_presentation_states).post(create_series_presentation_state),
+        )
+        .route(
             "/api/studies/{study}/series/{series}/nifti",
             get(export_series_nifti),
         )
@@ -856,6 +863,8 @@ pub fn build_router_with_metrics_jobs_audit_and_webhooks(
         .route("/fhir/ImagingStudy/{id}", get(fhir_get_imaging_study))
         .route("/fhir/DiagnosticReport", get(fhir_search_diagnostic_reports))
         .route("/fhir/DiagnosticReport/{id}", get(fhir_get_diagnostic_report))
+        .route("/fhir/Task", get(fhir_search_tasks).post(fhir_create_task))
+        .route("/fhir/Task/{id}", get(fhir_get_task).put(fhir_update_task))
         .route(
             "/dicomweb/workitems",
             get(ups_search_workitems).post(ups_create_workitem),
@@ -2580,6 +2589,96 @@ async fn get_series_segmentations(
     })))
 }
 
+async fn get_series_presentation_states(
+    State(state): State<AppState>,
+    AxumPath((study, series)): AxumPath<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let presentation_states = state
+        .store
+        .get_series_presentation_states(&study, &series)
+        .await?;
+    Ok(Json(serde_json::json!({
+        "study_instance_uid": study,
+        "referenced_series_instance_uid": series,
+        "presentation_states": presentation_states,
+    })))
+}
+
+async fn create_series_presentation_state(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    AxumPath((study, series)): AxumPath<(String, String)>,
+    Json(req): Json<CreateGspsRequest>,
+) -> Result<Response, ApiError> {
+    let parent = state
+        .store
+        .get_series_summary(&study, &series)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("series not found: {study}/{series}")))?;
+
+    let ref_sops: Vec<String> = if req.referenced_sop_instance_uids.is_empty() {
+        state
+            .store
+            .get_series_frame_descriptors(&study, &series)
+            .await?
+            .into_iter()
+            .map(|f| f.sop_instance_uid)
+            .collect()
+    } else {
+        req.referenced_sop_instance_uids.clone()
+    };
+
+    let deid = effective_deid(&state.config.deid, req.deidentify);
+    let generated = build_gsps_part10(&parent, &ref_sops, &req).map_err(ApiError::BadRequest)?;
+    let raw_bytes = Bytes::from(generated.dcm_bytes.clone());
+    let parsed = tokio::task::spawn_blocking(move || {
+        parse_dicom_instances_with_deid(&[raw_bytes], deid.as_ref())
+    })
+    .await
+    .map_err(|e| ApiError::BadRequest(e.to_string()))??;
+
+    let report = state.store.ingest(&parsed).await?;
+    state.store.invalidate_cache().await;
+    state
+        .metrics
+        .record_ingest(report.series_ingested, report.frames_ingested);
+    state.metrics.record_gsps_created();
+    state.audit.record(
+        "gsps_created",
+        "ok",
+        auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "study_instance_uid": generated.study_instance_uid,
+            "referenced_series_uid": series,
+            "pr_series_instance_uid": generated.series_instance_uid,
+            "pr_sop_instance_uid": generated.sop_instance_uid,
+            "label": generated.summary.label,
+        }),
+    );
+    emit_domain_event(
+        &state,
+        "gsps.created",
+        serde_json::json!({
+            "study_instance_uid": generated.study_instance_uid,
+            "referenced_series_uid": series,
+            "pr_series_instance_uid": generated.series_instance_uid,
+            "pr_sop_instance_uid": generated.sop_instance_uid,
+            "label": generated.summary.label,
+        }),
+    );
+
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "pr_series_instance_uid": generated.series_instance_uid,
+            "pr_sop_instance_uid": generated.sop_instance_uid,
+            "summary": generated.summary,
+            "ingested_instances": report.series_ingested,
+        })),
+    )
+        .into_response())
+}
+
 #[derive(Debug, Deserialize, Default)]
 struct NiftiExportQuery {
     gzip: Option<bool>,
@@ -4289,12 +4388,13 @@ async fn wado_instance_frames(
 
             let range_active = st.byte_range.is_some();
             for (handle, raw_bytes) in chunk_handles.iter().zip(raw_frames) {
-                let encoded = transcode_frame_bytes_for_wado(
+                let encoded = transcode_frame_bytes_for_wado_with_rep(
                     raw_bytes,
                     handle.rows.max(0) as usize,
                     handle.columns.max(0) as usize,
                     handle.samples_per_pixel.max(0) as usize,
                     handle.bits_allocated.max(0) as usize,
+                    handle.pixel_representation == 1,
                     st.syntax,
                     range_active,
                 )
@@ -4564,6 +4664,24 @@ struct FhirDiagnosticReportQuery {
     _offset: Option<usize>,
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct FhirTaskQuery {
+    status: Option<String>,
+    priority: Option<String>,
+    patient: Option<String>,
+    focus: Option<String>,
+    code: Option<String>,
+    _count: Option<usize>,
+    _offset: Option<usize>,
+}
+
+fn is_fhir_diagnostic_report_series(ser: &SeriesSummary) -> bool {
+    ser.modality.eq_ignore_ascii_case("SR")
+        || (!ser.modality.eq_ignore_ascii_case("PR")
+            && !ser.modality.eq_ignore_ascii_case("SEG")
+            && !ser.sr_text.trim().is_empty())
+}
+
 fn fhir_json_response(status: StatusCode, payload: serde_json::Value) -> Result<Response, ApiError> {
     Response::builder()
         .status(status)
@@ -4729,7 +4847,7 @@ async fn fhir_search_diagnostic_reports(
             }
         }
         for ser in &st.series {
-            if ser.modality.eq_ignore_ascii_case("SR") || !ser.sr_text.trim().is_empty() {
+            if is_fhir_diagnostic_report_series(ser) {
                 let full_url = if base_url.is_empty() {
                     format!("/fhir/DiagnosticReport/{}", ser.series_instance_uid)
                 } else {
@@ -4757,8 +4875,7 @@ async fn fhir_get_diagnostic_report(
 
     for st in &studies {
         if let Some(sr) = st.series.iter().find(|s| {
-            s.series_instance_uid == id
-                && (s.modality.eq_ignore_ascii_case("SR") || !s.sr_text.trim().is_empty())
+            s.series_instance_uid == id && is_fhir_diagnostic_report_series(s)
         }) {
             return fhir_json_response(StatusCode::OK, build_diagnostic_report(st, sr));
         }
@@ -4768,7 +4885,7 @@ async fn fhir_get_diagnostic_report(
             if let Some(sr) = st
                 .series
                 .iter()
-                .find(|s| s.modality.eq_ignore_ascii_case("SR") || !s.sr_text.trim().is_empty())
+                .find(|s| is_fhir_diagnostic_report_series(s))
             {
                 return fhir_json_response(StatusCode::OK, build_diagnostic_report(st, sr));
             }
@@ -4783,6 +4900,226 @@ async fn fhir_get_diagnostic_report(
             &format!("DiagnosticReport/{id} not found"),
         ),
     )
+}
+
+async fn fhir_search_tasks(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<FhirTaskQuery>,
+) -> Result<Response, ApiError> {
+    state.metrics.record_fhir_request();
+    let base_url = extract_request_origin(&headers).unwrap_or_default();
+
+    let status_filter = match query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match fhir_task_status_to_ups(raw) {
+            Ok(st) => Some(st),
+            Err(msg) => {
+                return fhir_json_response(
+                    StatusCode::BAD_REQUEST,
+                    fhir_operation_outcome("error", "invalid", &msg),
+                );
+            }
+        },
+        None => None,
+    };
+
+    let priority_filter = match query
+        .priority
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match fhir_priority_to_ups(raw) {
+            Ok(pr) => Some(pr),
+            Err(msg) => {
+                return fhir_json_response(
+                    StatusCode::BAD_REQUEST,
+                    fhir_operation_outcome("error", "invalid", &msg),
+                );
+            }
+        },
+        None => None,
+    };
+
+    let focus_study = query
+        .focus
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.strip_prefix("ImagingStudy/").unwrap_or(s).to_string());
+    let patient_filter = query
+        .patient
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.strip_prefix("Patient/").unwrap_or(s).to_string());
+    let code_filter = query
+        .code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.split('|').next_back().unwrap_or(s).to_string());
+
+    let filter = UpsFilter {
+        state: status_filter,
+        priority: priority_filter,
+        worklist_label: code_filter,
+        study_instance_uid: focus_study,
+        patient_id: patient_filter,
+        modality: None,
+    };
+    let items = state.worklist.list(&filter);
+    let total = items.len();
+    let offset = query._offset.unwrap_or(0).min(total);
+    let count = query._count.unwrap_or(50).clamp(1, 200);
+
+    let paged: Vec<(String, serde_json::Value)> = items
+        .into_iter()
+        .skip(offset)
+        .take(count)
+        .map(|item| {
+            let full_url = if base_url.is_empty() {
+                format!("/fhir/Task/{}", item.workitem_uid)
+            } else {
+                format!("{base_url}/fhir/Task/{}", item.workitem_uid)
+            };
+            let task = build_fhir_task(&item, &base_url);
+            (full_url, task)
+        })
+        .collect();
+
+    fhir_json_response(StatusCode::OK, build_searchset_bundle(paged, total))
+}
+
+async fn fhir_create_task(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    auth_ext: Option<Extension<AuthContext>>,
+    Json(payload): Json<serde_json::Value>,
+) -> Result<Response, ApiError> {
+    state.metrics.record_fhir_request();
+    let base_url = extract_request_origin(&headers).unwrap_or_default();
+
+    let mut req = match parse_fhir_task_create(&payload) {
+        Ok(r) => r,
+        Err(msg) => {
+            return fhir_json_response(
+                StatusCode::BAD_REQUEST,
+                fhir_operation_outcome("error", "invalid", &msg),
+            );
+        }
+    };
+
+    enrich_ups_request_from_store(&state, &mut req).await;
+    let item = match state.worklist.create(req) {
+        Ok(it) => it,
+        Err(UpsError::BadRequest(msg)) => {
+            return fhir_json_response(
+                StatusCode::BAD_REQUEST,
+                fhir_operation_outcome("error", "invalid", &msg),
+            );
+        }
+        Err(UpsError::Conflict(msg)) => {
+            return fhir_json_response(
+                StatusCode::CONFLICT,
+                fhir_operation_outcome("error", "conflict", &msg),
+            );
+        }
+        Err(UpsError::NotFound(msg)) => {
+            return fhir_json_response(
+                StatusCode::NOT_FOUND,
+                fhir_operation_outcome("error", "not-found", &msg),
+            );
+        }
+    };
+
+    record_ups_created_audit_and_webhook(&state, auth_ext.as_ref().map(|Extension(c)| c), &item);
+    let task_json = build_fhir_task(&item, &base_url);
+    let location = format!("/fhir/Task/{}", item.workitem_uid);
+    Response::builder()
+        .status(StatusCode::CREATED)
+        .header(CONTENT_TYPE, FHIR_JSON_CONTENT_TYPE)
+        .header(LOCATION, location)
+        .body(Body::from(serde_json::to_vec(&task_json).unwrap_or_default()))
+        .map_err(|e| ApiError::BadRequest(e.to_string()))
+}
+
+async fn fhir_get_task(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    state.metrics.record_fhir_request();
+    let base_url = extract_request_origin(&headers).unwrap_or_default();
+    let Some(item) = state.worklist.get(&id) else {
+        return fhir_json_response(
+            StatusCode::NOT_FOUND,
+            fhir_operation_outcome("error", "not-found", &format!("Task/{id} not found")),
+        );
+    };
+    fhir_json_response(StatusCode::OK, build_fhir_task(&item, &base_url))
+}
+
+async fn fhir_update_task(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    auth_ext: Option<Extension<AuthContext>>,
+    AxumPath(id): AxumPath<String>,
+    Json(payload): Json<serde_json::Value>,
+) -> Result<Response, ApiError> {
+    state.metrics.record_fhir_request();
+    let base_url = extract_request_origin(&headers).unwrap_or_default();
+
+    let mut req = match parse_fhir_task_update(&payload) {
+        Ok(r) => r,
+        Err(msg) => {
+            return fhir_json_response(
+                StatusCode::BAD_REQUEST,
+                fhir_operation_outcome("error", "invalid", &msg),
+            );
+        }
+    };
+
+    let Some(existing) = state.worklist.get(&id) else {
+        return fhir_json_response(
+            StatusCode::NOT_FOUND,
+            fhir_operation_outcome("error", "not-found", &format!("Task/{id} not found")),
+        );
+    };
+
+    if req.transaction_uid.is_none() && existing.state == UpsState::InProgress {
+        req.transaction_uid = existing.transaction_uid.clone();
+    }
+
+    let updated = match state.worklist.change_state(&id, req, false) {
+        Ok(it) => it,
+        Err(UpsError::BadRequest(msg)) => {
+            return fhir_json_response(
+                StatusCode::BAD_REQUEST,
+                fhir_operation_outcome("error", "invalid", &msg),
+            );
+        }
+        Err(UpsError::Conflict(msg)) => {
+            return fhir_json_response(
+                StatusCode::CONFLICT,
+                fhir_operation_outcome("error", "conflict", &msg),
+            );
+        }
+        Err(UpsError::NotFound(msg)) => {
+            return fhir_json_response(
+                StatusCode::NOT_FOUND,
+                fhir_operation_outcome("error", "not-found", &msg),
+            );
+        }
+    };
+
+    record_ups_updated_audit_and_webhook(&state, auth_ext.as_ref().map(|Extension(c)| c), &updated);
+    fhir_json_response(StatusCode::OK, build_fhir_task(&updated, &base_url))
 }
 
 async fn auto_enqueue_ups_after_ingest(state: &AppState, study_uids: &[String]) {

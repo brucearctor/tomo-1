@@ -2117,3 +2117,64 @@ dialog.upload-dialog.sql-dialog {
   color: #bbf7d0;
   border-color: #15803d;
 }
+
+.gsps-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.gsps-item {
+  padding: 0.5rem 0.6rem;
+  border-radius: 0.4rem;
+  border: 1px solid #334155;
+  background-color: #1e293b;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.gsps-item.is-active {
+  border-color: #38bdf8;
+  background-color: #0c2340;
+}
+
+.gsps-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+}
+
+.gsps-checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.8rem;
+  color: #e2e8f0;
+  cursor: pointer;
+}
+
+.gsps-overlay-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 12;
+}
+
+.gsps-overlay-label {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  padding: 0.22rem 0.55rem;
+  border-radius: 0.35rem;
+  background-color: rgba(15, 23, 42, 0.88);
+  border: 1px solid #38bdf8;
+  color: #f8fafc;
+  font-size: 0.78rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+

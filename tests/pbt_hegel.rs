@@ -3763,3 +3763,163 @@ fn pbt_ai_inference_connected_component_and_radiomics_invariants(tc: TestCase) {
     assert_eq!(qc.findings[0].voxel_count, 12 * 12 * 4);
     assert!(qc.mask_volume_u8.is_none());
 }
+
+#[hegel::test(test_cases = 20)]
+fn pbt_gsps_fhir_task_and_jpeg_transcode_invariants(tc: TestCase) {
+    use dicom_lance::codecs::{
+        encode_jpeg_baseline_frame, negotiate_wado_accept, NegotiatedTransferSyntax,
+        TS_JPEG_BASELINE,
+    };
+    use dicom_lance::fhir::{
+        build_fhir_task, fhir_priority_to_ups, fhir_task_status_to_ups, parse_fhir_task_create,
+        ups_priority_to_fhir, ups_state_to_fhir_task_status,
+    };
+    use dicom_lance::gsps::{
+        build_gsps_part10, parse_gsps_from_dicom_json, CreateGspsRequest, GspsTextAnnotation,
+    };
+    use dicom_lance::ups::{UpsPriority, UpsState, UpsWorkitem};
+
+    let rot_idx = tc.draw(gs::integers::<usize>().min_value(0).max_value(3));
+    let rotation_deg = [0, 90, 180, 270][rot_idx];
+    let invert = tc.draw(gs::booleans());
+    let horizontal_flip = tc.draw(gs::booleans());
+    let wc = tc.draw(gs::integers::<i32>().min_value(-800).max_value(400)) as f64;
+    let ww = tc.draw(gs::integers::<i32>().min_value(50).max_value(2000)) as f64;
+
+    let parent = SeriesSummary {
+        study_instance_uid: "1.2.826.0.1.777".to_string(),
+        series_instance_uid: "1.2.826.0.1.777.1".to_string(),
+        patient_id: "PAT-GSPS-PBT".to_string(),
+        patient_name: "Gsps^Pbt".to_string(),
+        accession_number: "ACC-777".to_string(),
+        study_date: "20261212".to_string(),
+        study_description: "CT PBT".to_string(),
+        modality: "CT".to_string(),
+        body_part_examined: "CHEST".to_string(),
+        series_number: 1,
+        series_description: "CT Series".to_string(),
+        instance_count: 1,
+        frame_count: 1,
+        rows: 16,
+        columns: 16,
+        spacing_x_mm: 1.0,
+        spacing_y_mm: 1.0,
+        spacing_z_mm: 2.0,
+        window_center_default: -600.0,
+        window_width_default: 1500.0,
+        is_volumetric: false,
+        sr_text: String::new(),
+        cohort_tags: vec![],
+        thumbnail_url: None,
+        score: None,
+    };
+
+    let gen = build_gsps_part10(
+        &parent,
+        &["1.2.826.0.1.777.1.1".to_string()],
+        &CreateGspsRequest {
+            label: "PBT_PRESET".to_string(),
+            description: Some("Randomized view".to_string()),
+            creator_name: Some("Tester^PBT".to_string()),
+            window_center: Some(wc),
+            window_width: Some(ww),
+            invert,
+            rotation_deg,
+            horizontal_flip,
+            referenced_sop_instance_uids: Vec::new(),
+            text_annotations: vec![GspsTextAnnotation {
+                text: "PBT Note".to_string(),
+                anchor_x: Some(0.5),
+                anchor_y: Some(0.25),
+                bounding_box_tl: None,
+                bounding_box_br: None,
+            }],
+            deidentify: None,
+        },
+    )
+    .unwrap();
+    let parsed_obj = dicom_object::from_reader(gen.dcm_bytes.as_slice()).unwrap();
+    let json_val = dicom_json::to_value(&*parsed_obj).unwrap();
+    let rt = parse_gsps_from_dicom_json(
+        &gen.series_instance_uid,
+        &gen.sop_instance_uid,
+        &gen.study_instance_uid,
+        "Randomized view",
+        &json_val,
+    )
+    .unwrap();
+    assert_eq!(rt.invert, invert);
+    assert_eq!(rt.rotation_deg, rotation_deg);
+    assert_eq!(rt.horizontal_flip, horizontal_flip);
+    assert_eq!(rt.window_center, Some(wc));
+    assert_eq!(rt.window_width, Some(ww));
+
+    // Bijective FHIR Task <-> UPS state & priority round-trip
+    let st_idx = tc.draw(gs::integers::<usize>().min_value(0).max_value(3));
+    let ups_state = [
+        UpsState::Scheduled,
+        UpsState::InProgress,
+        UpsState::Completed,
+        UpsState::Canceled,
+    ][st_idx];
+    assert_eq!(
+        fhir_task_status_to_ups(ups_state_to_fhir_task_status(ups_state)).unwrap(),
+        ups_state
+    );
+    let pr_idx = tc.draw(gs::integers::<usize>().min_value(0).max_value(2));
+    let ups_pr = [UpsPriority::High, UpsPriority::Medium, UpsPriority::Low][pr_idx];
+    assert_eq!(
+        fhir_priority_to_ups(ups_priority_to_fhir(ups_pr)).unwrap(),
+        ups_pr
+    );
+
+    if ups_state == UpsState::Scheduled {
+        let task = build_fhir_task(
+            &UpsWorkitem {
+                workitem_uid: "2.25.12345".to_string(),
+                state: ups_state,
+                transaction_uid: None,
+                priority: ups_pr,
+                procedure_step_label: "PBT Step".to_string(),
+                worklist_label: "AI_TRIAGE".to_string(),
+                study_instance_uid: "1.2.826.0.1.777".to_string(),
+                series_instance_uid: None,
+                patient_id: "PAT-PBT".to_string(),
+                patient_name: "Pbt^Patient".to_string(),
+                modality: "CT".to_string(),
+                assigned_to: None,
+                output_summary: None,
+                cancellation_reason: None,
+                created_at_unix_secs: 1_765_540_000,
+                updated_at_unix_secs: 1_765_540_000,
+            },
+            "https://tomo.example.org",
+        );
+        let req = parse_fhir_task_create(&task).unwrap();
+        assert_eq!(req.study_instance_uid.as_deref(), Some("1.2.826.0.1.777"));
+        assert_eq!(req.priority.as_deref(), Some(ups_pr.as_str()));
+    }
+
+    // JPEG Baseline negotiation + encoding invariants (SOI FF D8, EOI FF D9, even length)
+    let neg = negotiate_wado_accept(Some(&format!(
+        "multipart/related; type=\"image/jpeg\"; transfer-syntax={TS_JPEG_BASELINE}"
+    )))
+    .unwrap();
+    assert_eq!(neg.syntax, NegotiatedTransferSyntax::JpegBaseline);
+
+    let dim = tc.draw(gs::integers::<usize>().min_value(8).max_value(24));
+    let signed = tc.draw(gs::booleans());
+    let mut raw16 = Vec::with_capacity(dim * dim * 2);
+    for idx in 0..(dim * dim) {
+        let s: i16 = if signed {
+            -500 + ((idx % 120) as i16) * 5
+        } else {
+            ((idx % 200) as i16) * 10
+        };
+        raw16.extend_from_slice(&s.to_le_bytes());
+    }
+    let jpg = encode_jpeg_baseline_frame(&raw16, dim, dim, 1, 16, signed, 85).unwrap();
+    assert!(jpg.starts_with(&[0xFF, 0xD8]));
+    assert!(jpg.windows(2).any(|w| w == [0xFF, 0xD9]));
+    assert_eq!(jpg.len() % 2, 0);
+}

@@ -9,6 +9,7 @@ use dicom_object::{from_reader, DefaultDicomObject, InMemDicomObject};
 use dicom_pixeldata::{PixelDecoder, PixelRepresentation};
 
 use crate::deid::DeidConfig;
+use crate::gsps::{parse_gsps_from_dicom_json, GSPS_SOP_CLASS_UID};
 use crate::schema::{FrameRecord, SeriesRecord};
 use crate::seg::{extract_seg_summary_text, unpack_bitpacked_frames, SEGMENTATION_STORAGE_UID};
 
@@ -616,12 +617,30 @@ fn parse_single_dicom(bytes: &[u8], deid: Option<&DeidConfig>) -> Result<ParsedI
     let instance_number = opt_i32(ds, tags::INSTANCE_NUMBER).unwrap_or(1);
 
     let is_seg = modality == "SEG" || sop_class_uid == SEGMENTATION_STORAGE_UID;
+    let is_pr = modality == "PR" || sop_class_uid == GSPS_SOP_CLASS_UID;
 
     let sr_text = if modality == "SR" || ds.element_opt(tags::CONTENT_SEQUENCE).ok().flatten().is_some()
     {
         extract_sr_text(ds)
     } else if is_seg {
         extract_seg_summary_text(ds)
+    } else if is_pr {
+        let hdr = build_header_json(&file_obj, EXPLICIT_VR_LITTLE_ENDIAN_UID, None, false)?;
+        if let Ok(json_val) = serde_json::from_str::<serde_json::Value>(&hdr) {
+            if let Some(summary) = parse_gsps_from_dicom_json(
+                &series_uid,
+                &sop_uid,
+                &study_uid,
+                &series_description,
+                &json_val,
+            ) {
+                serde_json::to_string(&summary)?
+            } else {
+                hdr
+            }
+        } else {
+            hdr
+        }
     } else {
         String::new()
     };

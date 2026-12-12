@@ -59,6 +59,7 @@ pub fn classify_http_route(path: &str) -> &'static str {
         "/fhir/metadata" => "/fhir/metadata",
         "/fhir/ImagingStudy" => "/fhir/ImagingStudy",
         "/fhir/DiagnosticReport" => "/fhir/DiagnosticReport",
+        "/fhir/Task" => "/fhir/Task",
         "/api/inference/models" => "/api/inference/models",
         "/wado" => "/wado",
         p if p.starts_with("/dicomweb/workitems/") => {
@@ -81,6 +82,7 @@ pub fn classify_http_route(path: &str) -> &'static str {
         }
         p if p.starts_with("/fhir/ImagingStudy/") => "/fhir/ImagingStudy/{id}",
         p if p.starts_with("/fhir/DiagnosticReport/") => "/fhir/DiagnosticReport/{id}",
+        p if p.starts_with("/fhir/Task/") => "/fhir/Task/{id}",
         p if p.starts_with("/api/jobs/") => {
             if p.ends_with("/cancel") {
                 "/api/jobs/{id}/cancel"
@@ -103,6 +105,8 @@ pub fn classify_http_route(path: &str) -> &'static str {
                 "/api/studies/{study}/series/{series}/segmentations/nifti"
             } else if p.ends_with("/inference") {
                 "/api/studies/{study}/series/{series}/inference"
+            } else if p.ends_with("/presentation-states") {
+                "/api/studies/{study}/series/{series}/presentation-states"
             } else if p.ends_with("/segmentations") {
                 "/api/studies/{study}/series/{series}/segmentations"
             } else if p.ends_with("/nifti") {
@@ -277,6 +281,7 @@ pub struct AppMetrics {
     sse_clients_active: AtomicI64,
     sse_events_sent_total: AtomicU64,
     inference_runs_total: RwLock<BTreeMap<(String, &'static str), u64>>,
+    gsps_created_total: AtomicU64,
 }
 
 impl Default for AppMetrics {
@@ -325,6 +330,7 @@ impl AppMetrics {
             sse_clients_active: AtomicI64::new(0),
             sse_events_sent_total: AtomicU64::new(0),
             inference_runs_total: RwLock::new(BTreeMap::new()),
+            gsps_created_total: AtomicU64::new(0),
         }
     }
 
@@ -486,6 +492,10 @@ impl AppMetrics {
         if let Ok(mut map) = self.inference_runs_total.write() {
             *map.entry((model.to_string(), outcome)).or_insert(0) += 1;
         }
+    }
+
+    pub fn record_gsps_created(&self) {
+        self.gsps_created_total.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Renders all counters, gauges, and latency histograms in Prometheus text exposition format (`0.0.4`).
@@ -889,6 +899,17 @@ impl AppMetrics {
                 );
             }
         }
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_gsps_created_total Total DICOM Grayscale Softcopy Presentation States (GSPS) created."
+        );
+        let _ = writeln!(out, "# TYPE dicom_lance_gsps_created_total counter");
+        let _ = writeln!(
+            out,
+            "dicom_lance_gsps_created_total {}",
+            self.gsps_created_total.load(Ordering::Relaxed)
+        );
 
         if let Some(st) = stats {
             let _ = writeln!(

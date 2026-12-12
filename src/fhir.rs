@@ -3,6 +3,9 @@ use std::collections::BTreeSet;
 use serde_json::{json, Value};
 
 use crate::store::{SeriesSummary, StudySummary};
+use crate::ups::{
+    ChangeUpsStateRequest, CreateUpsWorkitemRequest, UpsPriority, UpsState, UpsWorkitem,
+};
 
 pub const FHIR_JSON_CONTENT_TYPE: &str = "application/fhir+json; charset=utf-8";
 
@@ -135,7 +138,7 @@ pub fn build_capability_statement(version: &str) -> Value {
         "format": ["json", "application/fhir+json"],
         "rest": [{
             "mode": "server",
-            "documentation": "Read-only HL7 FHIR R4 Imaging Bridge over Lance v2.2 DICOMweb lakehouse",
+            "documentation": "HL7 FHIR R4 Imaging & Workflow Bridge (ImagingStudy, DiagnosticReport, bidirectional Task <-> UPS-RS) over Lance v2.2 DICOMweb lakehouse",
             "resource": [
                 {
                     "type": "ImagingStudy",
@@ -160,6 +163,22 @@ pub fn build_capability_statement(version: &str) -> Value {
                         { "name": "patient", "type": "token" },
                         { "name": "imaging_study", "type": "reference" },
                         { "name": "date", "type": "date" }
+                    ]
+                },
+                {
+                    "type": "Task",
+                    "interaction": [
+                        { "code": "read" },
+                        { "code": "search-type" },
+                        { "code": "create" },
+                        { "code": "update" }
+                    ],
+                    "searchParam": [
+                        { "name": "status", "type": "token" },
+                        { "name": "priority", "type": "token" },
+                        { "name": "patient", "type": "token" },
+                        { "name": "focus", "type": "reference" },
+                        { "name": "code", "type": "token" }
                     ]
                 }
             ]
@@ -349,6 +368,390 @@ pub fn build_searchset_bundle(resources: Vec<(String, Value)>, total: usize) -> 
     })
 }
 
+/// Maps internal UPS `ProcedureStepState` to HL7 FHIR R4 `Task.status`.
+pub fn ups_state_to_fhir_task_status(state: UpsState) -> &'static str {
+    match state {
+        UpsState::Scheduled => "requested",
+        UpsState::InProgress => "in-progress",
+        UpsState::Completed => "completed",
+        UpsState::Canceled => "cancelled",
+    }
+}
+
+/// Maps HL7 FHIR R4 `Task.status` tokens to internal UPS `ProcedureStepState`.
+pub fn fhir_task_status_to_ups(raw: &str) -> Result<UpsState, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "requested" | "ready" | "received" | "accepted" | "draft" => Ok(UpsState::Scheduled),
+        "in-progress" | "in_progress" => Ok(UpsState::InProgress),
+        "completed" => Ok(UpsState::Completed),
+        "cancelled" | "canceled" | "rejected" | "failed" | "entered-in-error" => {
+            Ok(UpsState::Canceled)
+        }
+        other => Err(format!(
+            "unsupported FHIR Task status {other:?}: expected requested, in-progress, completed, or cancelled"
+        )),
+    }
+}
+
+/// Maps internal UPS priority to HL7 FHIR R4 `Task.priority`.
+pub fn ups_priority_to_fhir(priority: UpsPriority) -> &'static str {
+    match priority {
+        UpsPriority::High => "stat",
+        UpsPriority::Medium => "urgent",
+        UpsPriority::Low => "routine",
+    }
+}
+
+/// Maps HL7 FHIR R4 `Task.priority` tokens to internal UPS priority.
+pub fn fhir_priority_to_ups(raw: &str) -> Result<UpsPriority, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "stat" | "asap" | "high" => Ok(UpsPriority::High),
+        "urgent" | "medium" => Ok(UpsPriority::Medium),
+        "routine" | "low" => Ok(UpsPriority::Low),
+        other => Err(format!(
+            "unsupported FHIR Task priority {other:?}: expected stat, urgent, or routine"
+        )),
+    }
+}
+
+/// Formats UNIX seconds into ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SSZ`) using Howard Hinnant's civil calendar math.
+pub fn unix_secs_to_iso8601_utc(secs: u64) -> String {
+    let s = secs as i64;
+    let days = s.div_euclid(86_400);
+    let rem = s.rem_euclid(86_400);
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + if month <= 2 { 1 } else { 0 };
+
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Converts a Tomo `UpsWorkitem` into an HL7 FHIR R4 `Task` resource synchronized with UPS-RS.
+pub fn build_fhir_task(item: &UpsWorkitem, _base_url: &str) -> Value {
+    let mut identifiers = vec![json!({
+        "use": "official",
+        "system": "urn:dicom:uid",
+        "value": format!("urn:oid:{}", item.workitem_uid),
+    })];
+    if let Some(txn) = item.transaction_uid.as_deref().filter(|s| !s.is_empty()) {
+        identifiers.push(json!({
+            "system": "urn:dicom:ups-transaction-uid",
+            "value": format!("urn:oid:{txn}"),
+        }));
+    }
+
+    let mut inputs = Vec::new();
+    if let Some(ser_uid) = item.series_instance_uid.as_deref().filter(|s| !s.is_empty()) {
+        inputs.push(json!({
+            "type": { "text": "SeriesInstanceUID" },
+            "valueString": ser_uid,
+        }));
+    }
+    if !item.modality.trim().is_empty() {
+        inputs.push(json!({
+            "type": { "text": "Modality" },
+            "valueString": item.modality,
+        }));
+    }
+
+    let mut out = json!({
+        "resourceType": "Task",
+        "id": item.workitem_uid,
+        "identifier": identifiers,
+        "status": ups_state_to_fhir_task_status(item.state),
+        "intent": "order",
+        "priority": ups_priority_to_fhir(item.priority),
+        "code": {
+            "coding": [{
+                "system": "http://tomo.opentomo.org/CodeSystem/worklist-label",
+                "code": item.worklist_label,
+                "display": item.worklist_label,
+            }],
+            "text": item.worklist_label,
+        },
+        "description": item.procedure_step_label,
+        "focus": {
+            "reference": format!("ImagingStudy/{}", item.study_instance_uid),
+        },
+        "for": {
+            "identifier": { "value": item.patient_id },
+            "display": item.patient_name,
+        },
+        "authoredOn": unix_secs_to_iso8601_utc(item.created_at_unix_secs),
+        "lastModified": unix_secs_to_iso8601_utc(item.updated_at_unix_secs),
+    });
+
+    if let Some(map) = out.as_object_mut() {
+        if let Some(owner) = item.assigned_to.as_deref().filter(|s| !s.is_empty()) {
+            map.insert("owner".to_string(), json!({ "display": owner }));
+        }
+        if let Some(reason) = item.cancellation_reason.as_deref().filter(|s| !s.is_empty()) {
+            map.insert("statusReason".to_string(), json!({ "text": reason }));
+        }
+        if !inputs.is_empty() {
+            map.insert("input".to_string(), Value::Array(inputs));
+        }
+        if let Some(summary) = item.output_summary.as_deref().filter(|s| !s.is_empty()) {
+            map.insert(
+                "output".to_string(),
+                json!([{
+                    "type": { "text": "ResultSummary" },
+                    "valueString": summary,
+                }]),
+            );
+        }
+    }
+
+    out
+}
+
+fn extract_task_identifier(doc: &Value, expected_system: &str) -> Option<String> {
+    let items = doc.get("identifier")?.as_array()?;
+    for item in items {
+        let sys = item.get("system").and_then(Value::as_str).unwrap_or("");
+        if sys == expected_system {
+            if let Some(val) = item.get("value").and_then(Value::as_str) {
+                let clean = val.trim();
+                let stripped = clean.strip_prefix("urn:oid:").unwrap_or(clean);
+                if !stripped.is_empty() {
+                    return Some(stripped.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_task_input_string(doc: &Value, expected_type: &str) -> Option<String> {
+    let inputs = doc.get("input")?.as_array()?;
+    for entry in inputs {
+        let type_text = entry
+            .get("type")
+            .and_then(|t| t.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if type_text.eq_ignore_ascii_case(expected_type) {
+            if let Some(v) = entry.get("valueString").and_then(Value::as_str) {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_task_output_string(doc: &Value) -> Option<String> {
+    let outputs = doc.get("output")?.as_array()?;
+    for entry in outputs {
+        if let Some(v) = entry.get("valueString").and_then(Value::as_str) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn strip_study_ref(raw: &str) -> String {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix("ImagingStudy/")
+        .or_else(|| trimmed.strip_prefix("urn:oid:"))
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+/// Parses an HL7 FHIR R4 `Task` JSON body into a `CreateUpsWorkitemRequest`.
+pub fn parse_fhir_task_create(doc: &Value) -> Result<CreateUpsWorkitemRequest, String> {
+    if let Some(rt) = doc.get("resourceType").and_then(Value::as_str) {
+        if rt != "Task" {
+            return Err(format!("expected resourceType \"Task\", got {rt:?}"));
+        }
+    }
+
+    if let Some(st) = doc.get("status").and_then(Value::as_str) {
+        let parsed = fhir_task_status_to_ups(st)?;
+        if parsed != UpsState::Scheduled {
+            return Err(format!(
+                "new FHIR Task must start in an open requested status (got {st:?})"
+            ));
+        }
+    }
+
+    let study_raw = doc
+        .get("focus")
+        .and_then(|f| {
+            f.get("reference")
+                .and_then(Value::as_str)
+                .or_else(|| f.get("identifier").and_then(|i| i.get("value")).and_then(Value::as_str))
+        })
+        .map(strip_study_ref)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "Task.focus.reference (e.g. \"ImagingStudy/<StudyInstanceUID>\") is required"
+                .to_string()
+        })?;
+
+    let priority = doc
+        .get("priority")
+        .and_then(Value::as_str)
+        .map(|p| fhir_priority_to_ups(p).map(|u| u.as_str().to_string()))
+        .transpose()?;
+
+    let workitem_uid = doc
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| extract_task_identifier(doc, "urn:dicom:uid"));
+
+    let worklist_label = doc
+        .get("code")
+        .and_then(|c| {
+            c.get("text")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    c.get("coding")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.first())
+                        .and_then(|item| item.get("code").and_then(Value::as_str))
+                })
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let procedure_step_label = doc
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let patient_id = doc
+        .get("for")
+        .and_then(|f| {
+            f.get("identifier")
+                .and_then(|i| i.get("value"))
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    f.get("reference")
+                        .and_then(Value::as_str)
+                        .map(|r| r.strip_prefix("Patient/").unwrap_or(r))
+                })
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let patient_name = doc
+        .get("for")
+        .and_then(|f| f.get("display"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let assigned_to = doc
+        .get("owner")
+        .and_then(|o| {
+            o.get("display")
+                .and_then(Value::as_str)
+                .or_else(|| o.get("reference").and_then(Value::as_str))
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let series_instance_uid = extract_task_input_string(doc, "SeriesInstanceUID");
+    let modality = extract_task_input_string(doc, "Modality");
+
+    Ok(CreateUpsWorkitemRequest {
+        workitem_uid,
+        priority,
+        procedure_step_label,
+        worklist_label,
+        study_instance_uid: Some(study_raw),
+        series_instance_uid,
+        patient_id,
+        patient_name,
+        modality,
+        assigned_to,
+    })
+}
+
+/// Parses an HL7 FHIR R4 `Task` update JSON body into a `ChangeUpsStateRequest`.
+pub fn parse_fhir_task_update(doc: &Value) -> Result<ChangeUpsStateRequest, String> {
+    if let Some(rt) = doc.get("resourceType").and_then(Value::as_str) {
+        if rt != "Task" {
+            return Err(format!("expected resourceType \"Task\", got {rt:?}"));
+        }
+    }
+
+    let status_raw = doc
+        .get("status")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Task.status is required for Task update".to_string())?;
+    let ups_state = fhir_task_status_to_ups(status_raw)?;
+
+    let transaction_uid = extract_task_identifier(doc, "urn:dicom:ups-transaction-uid");
+    let assigned_to = doc
+        .get("owner")
+        .and_then(|o| {
+            o.get("display")
+                .and_then(Value::as_str)
+                .or_else(|| o.get("reference").and_then(Value::as_str))
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let output_summary = extract_task_output_string(doc).or_else(|| {
+        doc.get("note")
+            .and_then(Value::as_array)
+            .and_then(|n| n.first())
+            .and_then(|item| item.get("text"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
+    let cancellation_reason = doc
+        .get("statusReason")
+        .and_then(|r| {
+            r.get("text").and_then(Value::as_str).or_else(|| {
+                r.get("coding")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(|c| c.get("display").and_then(Value::as_str))
+            })
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    Ok(ChangeUpsStateRequest {
+        state: ups_state.as_str().to_string(),
+        transaction_uid,
+        assigned_to,
+        output_summary,
+        cancellation_reason,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -452,5 +855,71 @@ mod tests {
             "ImagingStudy/1.2.826.0.1.3680043.10.5432.1001"
         );
         assert_eq!(dr["conclusion"], "Lung-RADS 4B suspicious nodule");
+    }
+
+    #[test]
+    fn fhir_task_ups_round_trip_and_capability_statement() {
+        let cap = build_capability_statement("0.17.0");
+        let resources = cap["rest"][0]["resource"].as_array().unwrap();
+        assert!(resources.iter().any(|r| r["type"] == "Task"));
+
+        for st in [
+            UpsState::Scheduled,
+            UpsState::InProgress,
+            UpsState::Completed,
+            UpsState::Canceled,
+        ] {
+            let fhir_status = ups_state_to_fhir_task_status(st);
+            assert_eq!(fhir_task_status_to_ups(fhir_status).unwrap(), st);
+        }
+        for pr in [UpsPriority::High, UpsPriority::Medium, UpsPriority::Low] {
+            let fhir_pr = ups_priority_to_fhir(pr);
+            assert_eq!(fhir_priority_to_ups(fhir_pr).unwrap(), pr);
+        }
+
+        let item = UpsWorkitem {
+            workitem_uid: "2.25.99991".to_string(),
+            state: UpsState::InProgress,
+            transaction_uid: Some("2.25.99992".to_string()),
+            priority: UpsPriority::High,
+            procedure_step_label: "CT Lung Triage".to_string(),
+            worklist_label: "AI_TRIAGE".to_string(),
+            study_instance_uid: "1.2.826.0.1.3680043.10.5432.1001".to_string(),
+            series_instance_uid: Some("1.2.826.0.1.3680043.10.5432.1001.1".to_string()),
+            patient_id: "PAT-001".to_string(),
+            patient_name: "Rivera^Elena".to_string(),
+            modality: "CT".to_string(),
+            assigned_to: Some("radiologist-a".to_string()),
+            output_summary: None,
+            cancellation_reason: None,
+            created_at_unix_secs: 1_765_540_000,
+            updated_at_unix_secs: 1_765_540_120,
+        };
+        let task = build_fhir_task(&item, "https://tomo.example.org");
+        assert_eq!(task["resourceType"], "Task");
+        assert_eq!(task["status"], "in-progress");
+        assert_eq!(task["priority"], "stat");
+        assert_eq!(
+            task["focus"]["reference"],
+            "ImagingStudy/1.2.826.0.1.3680043.10.5432.1001"
+        );
+        assert_eq!(task["owner"]["display"], "radiologist-a");
+
+        let upd = parse_fhir_task_update(&json!({
+            "resourceType": "Task",
+            "status": "completed",
+            "identifier": [{
+                "system": "urn:dicom:ups-transaction-uid",
+                "value": "urn:oid:2.25.99992"
+            }],
+            "output": [{
+                "type": { "text": "ResultSummary" },
+                "valueString": "Nodule measured"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(upd.state, "COMPLETED");
+        assert_eq!(upd.transaction_uid.as_deref(), Some("2.25.99992"));
+        assert_eq!(upd.output_summary.as_deref(), Some("Nodule measured"));
     }
 }

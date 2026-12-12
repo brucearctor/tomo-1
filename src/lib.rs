@@ -10,6 +10,7 @@ pub mod embedding;
 pub mod events;
 pub mod export;
 pub mod fhir;
+pub mod gsps;
 pub mod inference;
 pub mod jobs;
 pub mod metrics;

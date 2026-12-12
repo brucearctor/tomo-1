@@ -12,8 +12,10 @@ import {
   cancelJob,
   compactDatasets,
   computeVoiRange,
+  createFhirTask,
   createMeasurementSrDicom,
   createMeasurementSrDirect,
+  createSeriesPresentationState,
   createWebhookTarget,
   deleteSeries,
   deleteStudy,
@@ -23,10 +25,12 @@ import {
   downloadStudyZip,
   fetchAuditLog,
   fetchDatasetVersions,
+  fetchFhirTasks,
   fetchInferenceModels,
   fetchInstanceWadoMetadata,
   fetchJob,
   fetchJobs,
+  fetchSeriesPresentationStates,
   fetchWebhooks,
   type FrameDescriptor,
   getAuthHeaders,
@@ -1643,6 +1647,119 @@ describe('DICOM Lance API helpers', () => {
       '/api/studies/1.2.3/series/1.2.3.1/inference',
       expect.objectContaining({ method: 'POST' }),
     );
+  });
+
+  it('lists and creates DICOM GSPS presentation states and syncs FHIR R4 Tasks', async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            presentation_states: [
+              {
+                pr_series_instance_uid: '1.2.3.900',
+                pr_sop_instance_uid: '1.2.3.900.1',
+                referenced_study_uid: '1.2.3',
+                referenced_series_uid: '1.2.3.1',
+                referenced_sop_instance_uids: ['1.2.3.1.1'],
+                label: 'LUNG_VIEW',
+                description: 'GSPS: LUNG_VIEW',
+                creator_name: 'Tomo^Viewer',
+                creation_date: '20261212',
+                window_center: -600,
+                window_width: 1500,
+                invert: true,
+                rotation_deg: 90,
+                horizontal_flip: false,
+                text_annotations: [{ text: 'Check apex', anchor_x: 0.5, anchor_y: 0.2 }],
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            pr_series_instance_uid: '1.2.3.901',
+            pr_sop_instance_uid: '1.2.3.901.1',
+            ingested_instances: 1,
+            summary: {
+              pr_series_instance_uid: '1.2.3.901',
+              pr_sop_instance_uid: '1.2.3.901.1',
+              referenced_study_uid: '1.2.3',
+              referenced_series_uid: '1.2.3.1',
+              referenced_sop_instance_uids: ['1.2.3.1.1'],
+              label: 'INVERSE_ROT',
+              description: 'Inverse 180',
+              creator_name: 'Tomo^Viewer',
+              creation_date: '20261212',
+              window_center: 40,
+              window_width: 400,
+              invert: true,
+              rotation_deg: 180,
+              horizontal_flip: true,
+              text_annotations: [],
+            },
+          }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            resourceType: 'Task',
+            id: '2.25.555',
+            status: 'requested',
+            priority: 'stat',
+            focus: { reference: 'ImagingStudy/1.2.3' },
+          }),
+          { status: 201, headers: { 'Content-Type': 'application/fhir+json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            resourceType: 'Bundle',
+            type: 'searchset',
+            total: 1,
+            entry: [
+              {
+                resource: {
+                  resourceType: 'Task',
+                  id: '2.25.555',
+                  status: 'requested',
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/fhir+json' } },
+        ),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const states = await fetchSeriesPresentationStates('1.2.3', '1.2.3.1');
+    expect(states).toHaveLength(1);
+    expect(states[0].label).toBe('LUNG_VIEW');
+
+    const created = await createSeriesPresentationState('1.2.3', '1.2.3.1', {
+      label: 'INVERSE_ROT',
+      invert: true,
+      rotation_deg: 180,
+      horizontal_flip: true,
+    });
+    expect(created.summary.rotation_deg).toBe(180);
+
+    const task = await createFhirTask({
+      status: 'requested',
+      priority: 'stat',
+      focus: { reference: 'ImagingStudy/1.2.3' },
+    });
+    expect(task.id).toBe('2.25.555');
+
+    const listed = await fetchFhirTasks({ status: 'requested' });
+    expect(listed).toHaveLength(1);
+    expect(listed[0].id).toBe('2.25.555');
   });
 
   afterEach(() => {
