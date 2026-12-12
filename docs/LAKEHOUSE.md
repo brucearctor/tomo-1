@@ -75,15 +75,18 @@ tomo query --data-dir ./data --format json --series-version 1 \
 tomo query --dataset-uri s3://your-bucket/tomo --format csv "SELECT * EXCLUDE (thumbnail_png, series_embedding) FROM dicom_series"
 ```
 
-### In-Server HTTP SQL API (`POST /api/sql`) & Workstation SQL Explorer
+### In-Server HTTP SQL API (`POST /api/sql`), Saved Queries & Apache Arrow IPC Cohort Export
 
-The running Tomo HTTP server exposes read-only Apache DataFusion execution over `POST /api/sql` (`read` role, row-capped and timeout-bounded with compact `<binary N bytes>` and `<vector[N]>` placeholders for blobs/embeddings) as well as the interactive **SQL Explorer** (`Q`) modal in the viewer:
+The running Tomo HTTP server exposes read-only Apache DataFusion execution over `POST /api/sql` (`read` role, row-capped and timeout-bounded with compact `<binary N bytes>` and `<vector[N]>` placeholders for blobs/embeddings), durable **Saved SQL Queries** (`GET/POST /api/sql/saved`, `DELETE /api/sql/saved/{id}` persisted in `<data_dir>/saved_sql_queries.json`), and the interactive **SQL Explorer** (`Q`) modal in the viewer. For downstream columnar workflows without pixel blob I/O, `/api/export/series` and `/api/export/frames` also support zero-copy **Apache Arrow IPC** (`?format=arrow` / `Accept: application/vnd.apache.arrow.file`) alongside Snappy **Parquet** (`?format=parquet`), NDJSON, JSON, and CSV:
 
 ```bash
 curl -sf -X POST -H "Authorization: Bearer $API_TOKEN_READ" \
   -H "Content-Type: application/json" \
   -d '{"sql":"SELECT modality, COUNT(*) AS series FROM dicom_series GROUP BY modality","max_rows":500}' \
   http://127.0.0.1:8090/api/sql | jq
+
+curl -sf -H "Authorization: Bearer $API_TOKEN_READ" \
+  "http://127.0.0.1:8090/api/export/series?format=arrow" -o cohort.arrow
 ```
 
 ---

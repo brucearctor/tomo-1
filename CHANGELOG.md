@@ -4,6 +4,26 @@ All notable changes to **Tomo (`dicom-lance`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.17.0] - 2026-12-12
+
+### Added
+- **Interactive AI Inference Runner (`src/inference.rs`, `src/api.rs`, `src/cli.rs`, `src/auth.rs`, `src/metrics.rs`, `src/webhooks.rs`, `src/openapi.rs`, `deploy/helm/dicom-lance/`, `web/`)**:
+  - Added built-in CPU lesion/tissue segmentation models alongside optional remote HTTP NIfTI inference workers (`--inference-url` / `INFERENCE_URL`, `--inference-token` / `INFERENCE_TOKEN`, and Helm `inference.*` values).
+  - Exposed `GET /api/inference/models` (`Read` role) and `POST /api/studies/{study}/series/{series}/inference` (`Annotate` role), automatically generating paired `DICOM SEG` + `TID 1500` `Comprehensive SR` series, optionally completing linked UPS-RS workitems, recording `dicom_lance_inference_runs_total`, emitting `"inference.completed"` SSE/webhook events, and adding the Workstation **Run AI** modal.
+- **DICOM GSPS (`PR`), HL7 FHIR R4 `Task` <-> UPS-RS Sync & WADO-RS JPEG Baseline (`src/gsps.rs`, `src/fhir.rs`, `src/codecs.rs`, `src/dicom_ingest.rs`, `src/store.rs`, `src/api.rs`, `web/`)**:
+  - Added Grayscale Softcopy Presentation State (`PR`) parsing/building (`src/gsps.rs`), persisting `GspsSummary` JSON on `dicom_series.sr_text` (keeping `dicom_frames.lance` strictly pixel-frames-only), `GET/POST /api/studies/{study}/series/{series}/presentation-states`, `dicom_lance_gsps_created_total`, `"gsps.created"` SSE/webhook events, and Workstation **GSPS** drawer + overlay annotations.
+  - Added bidirectional HL7 FHIR R4 `Task` <-> DICOMweb UPS-RS worklist sync (`GET/POST /fhir/Task`, `GET/PUT /fhir/Task/{id}`, updated `/fhir/metadata` `CapabilityStatement`, and `DiagnosticReport` guards excluding `PR`/`SEG`).
+  - Added WADO-RS JPEG Baseline (`1.2.840.10008.1.2.4.50` / `image/jpeg`) frame transcoding (`src/codecs.rs`, `src/store.rs`, `src/api.rs`).
+- **Apache Arrow IPC Cohort Export, Durable Saved SQL Queries & Cohort Analytics Modal (`src/export.rs`, `src/sql.rs`, `src/api.rs`, `web/src/cornerstone/cohortCharts.ts`, `web/src/App.tsx`)**:
+  - Added zero-copy Apache Arrow IPC file export (`?format=arrow` / `?format=ipc` and `Accept: application/vnd.apache.arrow.file`) on `/api/export/series` and `/api/export/frames`.
+  - Added `SavedSqlStore` persisted at `<data_dir>/saved_sql_queries.json`, `GET/POST /api/sql/saved`, and `DELETE /api/sql/saved/{id}`, wired into the Workstation **SQL Explorer** modal.
+  - Added interactive SVG **Cohort Analytics** modal (`web/src/cornerstone/cohortCharts.ts`, native `<dialog closedby="any">`, clickable modality filter pivots, semantic modality breakdown table, and 1-click Arrow/Parquet quick exports).
+
+### Changed
+- **Refreshed Workstation Screenshot & Re-Run Release Benchmarks (`docs/preview.png`, `BENCHMARKS.md`, `README.md`)**:
+  - Re-captured `1600×900` `docs/preview.png` against the live seeded release `tomo` workstation displaying the Chest CT RUL Nodule `DICOM SEG` overlay, HU Histogram drawer, Cine controls, `GSPS`, `Analytics`, `Worklist`, and `Run AI`.
+  - Re-ran all three release benchmarks (`128x128` 10,240 frames, `512x512` 4,096 frames, and `pylance` vs SQLite+raw `2,048 × 512x512`) sequentially on Apple M2 (`8` cores, `24 GiB` RAM) and updated `BENCHMARKS.md` and `README.md`.
+
 ## [0.16.0] - 2026-12-07
 
 ### Added
