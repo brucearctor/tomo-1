@@ -378,7 +378,7 @@ fn expected_slice_byte_len(slice: &NiftiSliceInput) -> Result<usize, NiftiError>
         .ok_or_else(|| NiftiError::Invalid("slice byte size overflow".to_string()))
 }
 
-fn slice_to_rescaled_f32(slice: &NiftiSliceInput) -> Result<Vec<f32>, NiftiError> {
+pub fn slice_to_rescaled_f32(slice: &NiftiSliceInput) -> Result<Vec<f32>, NiftiError> {
     let expected = expected_slice_byte_len(slice)?;
     if slice.bytes.len() < expected {
         return Err(NiftiError::Invalid(format!(

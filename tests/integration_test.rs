@@ -9662,3 +9662,159 @@ async fn test_parquet_cohort_export_and_live_sse_events() {
     drop(sse_resp);
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn test_v017_ai_inference_runner_seg_sr_and_worklist_completion() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_arc = Arc::new(DicomLanceStore::new(dir.path().to_path_buf()));
+    seed_phantoms_into_store(&store_arc).await.unwrap();
+
+    let cfg = ServerConfig {
+        read_tokens: vec!["inf-read".to_string()],
+        annotate_tokens: vec!["inf-ann".to_string()],
+        admin_tokens: vec!["inf-admin".to_string()],
+        ups_auto_enqueue: true,
+        ups_auto_label: "AI_TRIAGE".to_string(),
+        ..Default::default()
+    };
+    let app = build_router_with_config(store_arc.clone(), None, cfg);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+
+    // 1. Model discovery (Read role allowed)
+    let models_resp = client
+        .get(format!("http://{addr}/api/inference/models"))
+        .header("Authorization", "Bearer inf-read")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(models_resp.status(), reqwest::StatusCode::OK);
+    let models_json: serde_json::Value = models_resp.json().await.unwrap();
+    let models_arr = models_json["models"].as_array().unwrap();
+    assert!(models_arr.iter().any(|m| m["id"] == "ct-nodule-detector-v1"));
+    assert!(models_arr.iter().any(|m| m["id"] == "radiomics-qc-v1"));
+
+    // 2. Read-only token is rejected with 403 Forbidden on inference execution
+    let forbid_res = client
+        .post(format!(
+            "http://{addr}/api/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/inference"
+        ))
+        .header("Authorization", "Bearer inf-read")
+        .json(&serde_json::json!({ "model_id": "ct-nodule-detector-v1" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbid_res.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 3. Create an open UPS workitem for this study/series
+    let create_ups = client
+        .post(format!("http://{addr}/api/workitems"))
+        .header("Authorization", "Bearer inf-ann")
+        .json(&serde_json::json!({
+            "study_instance_uid": CT_STUDY_UID,
+            "series_instance_uid": CT_SERIES_UID,
+            "procedure_step_label": "CT Nodule AI",
+            "worklist_label": "AI_TRIAGE",
+            "priority": "HIGH"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_ups.status(), reqwest::StatusCode::CREATED);
+    let created_ups: serde_json::Value = create_ups.json().await.unwrap();
+    let workitem_uid = created_ups["workitem_uid"].as_str().unwrap().to_string();
+
+    // 4. Execute CT nodule inference -> creates paired DICOM SEG + TID 1500 SR + completes workitem
+    let run_res = client
+        .post(format!(
+            "http://{addr}/api/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/inference"
+        ))
+        .header("Authorization", "Bearer inf-ann")
+        .json(&serde_json::json!({
+            "model_id": "ct-nodule-detector-v1",
+            "workitem_uid": workitem_uid,
+            "min_hu": -250.0,
+            "max_hu": 300.0,
+            "segment_label": "AI Nodule Finding",
+            "create_seg": true,
+            "create_sr": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(run_res.status(), reqwest::StatusCode::OK);
+    let run_json: serde_json::Value = run_res.json().await.unwrap();
+    assert_eq!(run_json["model_id"], "ct-nodule-detector-v1");
+    assert_eq!(run_json["workitem_state"], "COMPLETED");
+    let seg_uid = run_json["seg_series_instance_uid"]
+        .as_str()
+        .expect("expected created DICOM SEG series UID");
+    let sr_uid = run_json["sr_series_instance_uid"]
+        .as_str()
+        .expect("expected created TID 1500 SR series UID");
+    assert!(!seg_uid.is_empty() && !sr_uid.is_empty());
+
+    // 5. Verify new SEG and SR series are queryable on the study + metrics updated
+    let segs_res = client
+        .get(format!(
+            "http://{addr}/api/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/segmentations"
+        ))
+        .header("Authorization", "Bearer inf-read")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(segs_res.status(), reqwest::StatusCode::OK);
+    let segs_json: serde_json::Value = segs_res.json().await.unwrap();
+    assert!(segs_json["segmentations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["seg_series_instance_uid"] == seg_uid));
+
+    let metrics_text = client
+        .get(format!("http://{addr}/metrics"))
+        .header("Authorization", "Bearer inf-read")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(metrics_text.contains(
+        "dicom_lance_inference_runs_total{model=\"ct-nodule-detector-v1\",outcome=\"ok\"} 1"
+    ));
+
+    // 6. Verify Radiomics QC SR-only execution + OpenAPI registration
+    let qc_res = client
+        .post(format!(
+            "http://{addr}/api/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/inference"
+        ))
+        .header("Authorization", "Bearer inf-ann")
+        .json(&serde_json::json!({ "model_id": "radiomics-qc-v1", "create_seg": false, "create_sr": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(qc_res.status(), reqwest::StatusCode::OK);
+    let qc_json: serde_json::Value = qc_res.json().await.unwrap();
+    assert!(qc_json["seg_series_instance_uid"].is_null());
+    assert!(qc_json["sr_series_instance_uid"].is_string());
+
+    let openapi: serde_json::Value = client
+        .get(format!("http://{addr}/api/openapi.json"))
+        .header("Authorization", "Bearer inf-read")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(openapi["paths"]["/api/inference/models"].is_object());
+    assert!(openapi["paths"]["/api/studies/{study}/series/{series}/inference"].is_object());
+
+    server_handle.abort();
+}

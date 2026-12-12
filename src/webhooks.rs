@@ -25,6 +25,7 @@ pub const SUPPORTED_WEBHOOK_EVENTS: &[&str] = &[
     "retention.completed",
     "workitem.created",
     "workitem.updated",
+    "inference.completed",
     "webhook.test",
 ];
 

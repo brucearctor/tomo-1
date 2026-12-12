@@ -330,6 +330,37 @@ pub fn build_openapi_spec() -> Value {
     );
     add_path(
         &mut paths,
+        "/api/inference/models",
+        json!({
+            "get": op(
+                "List available built-in CPU and optional remote HTTP AI inference models",
+                "read",
+                &["AI Interop"],
+                None,
+            )
+        }),
+    );
+    add_path(
+        &mut paths,
+        "/api/studies/{study}/series/{series}/inference",
+        json!({
+            "post": op(
+                "Run AI inference on a series volume, optionally creating paired DICOM SEG + TID 1500 SR series and completing a linked UPS-RS workitem",
+                "annotate",
+                &["AI Interop"],
+                Some(json!({
+                    "requestBody": {
+                        "required": false,
+                        "content": {
+                            "application/json": { "schema": { "type": "object" } }
+                        }
+                    }
+                })),
+            )
+        }),
+    );
+    add_path(
+        &mut paths,
         "/api/studies/{study}/series/{series}/measurements/sr",
         json!({ "post": op("Serialize viewer measurements into DICOM SR (TID 1500)", "annotate", &["Annotations"], None) }),
     );

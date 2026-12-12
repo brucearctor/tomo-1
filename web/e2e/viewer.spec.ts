@@ -2088,6 +2088,63 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
       }),
     );
 
+    await page.route('**/api/inference/models', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          models: [
+            {
+              id: 'ct-nodule-detector-v1',
+              name: 'CT Pulmonary Nodule & Lesion Detector (CPU)',
+              kind: 'builtin_cpu',
+              modalities: ['CT'],
+              description: '3D lesion detector',
+              outputs: ['DICOM SEG', 'TID 1500 SR'],
+            },
+            {
+              id: 'radiomics-qc-v1',
+              name: '3D Radiomics & Volume QC Profiler (CPU)',
+              kind: 'builtin_cpu',
+              modalities: ['CT', 'MR'],
+              description: 'Volume QC',
+              outputs: ['TID 1500 SR'],
+            },
+          ],
+        }),
+      }),
+    );
+
+    await page.route('**/api/studies/*/series/*/inference', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          model_id: 'ct-nodule-detector-v1',
+          study_instance_uid: CINE_STUDY,
+          series_instance_uid: CINE_SERIES,
+          findings: [
+            {
+              label: 'AI Candidate Lesion',
+              voxel_count: 64,
+              volume_mm3: 128.0,
+              max_diameter_mm: 8.4,
+              mean_value: 42.5,
+              std_dev: 6.1,
+              centroid_z_mm: 2.5,
+              slice_index: 1,
+            },
+          ],
+          summary_text: 'ct-nodule-detector-v1: detected 1 candidate lesion at z = 2.5 mm.',
+          execution_ms: 18,
+          seg_series_instance_uid: `${CINE_STUDY}.99`,
+          sr_series_instance_uid: `${CINE_STUDY}.100`,
+          workitem_uid: null,
+          workitem_state: null,
+        }),
+      }),
+    );
+
     await page.route('**/api/deid/preview', (route) =>
       route.fulfill({
         status: 200,
@@ -2226,6 +2283,23 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
       .analyze();
     expect(auditA11y.violations).toEqual([]);
     await auditDialog.getByRole('button', { name: 'Close' }).click();
+
+    // 7. Interactive AI Inference Runner modal + findings table + Axe WCAG 2.2 AA
+    await page.getByRole('button', { name: 'Run AI', exact: true }).click();
+    const inferenceDialog = page.getByRole('dialog', {
+      name: 'Interactive AI Inference Runner',
+    });
+    await expect(inferenceDialog).toBeVisible();
+    await inferenceDialog.getByRole('button', { name: 'Execute AI Model' }).click();
+    await expect(inferenceDialog.getByRole('rowheader', { name: 'AI Candidate Lesion' })).toBeVisible();
+    await expect(inferenceDialog.getByText(/SEG:/)).toBeVisible();
+    await expect(inferenceDialog.getByText(/SR:/)).toBeVisible();
+    const inferenceA11y = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+      .options({ rules: { 'target-size': { enabled: true } } })
+      .analyze();
+    expect(inferenceA11y.violations).toEqual([]);
+    await inferenceDialog.getByRole('button', { name: 'Close' }).click();
 
     const storageCounts = await page.evaluate(() => ({
       local: window.localStorage.length,

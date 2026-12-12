@@ -134,6 +134,7 @@ pub fn required_role_for_request(method: &Method, path: &str) -> Role {
             && (path.ends_with("/tags")
                 || path.ends_with("/measurements/sr")
                 || path.ends_with("/segmentations/nifti")
+                || path.ends_with("/inference")
                 || path.ends_with("/route")))
         || (*method == Method::POST && path == "/dicomweb/studies")
         || ((path == "/dicomweb/workitems"

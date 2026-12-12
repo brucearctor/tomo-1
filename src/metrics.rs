@@ -59,6 +59,7 @@ pub fn classify_http_route(path: &str) -> &'static str {
         "/fhir/metadata" => "/fhir/metadata",
         "/fhir/ImagingStudy" => "/fhir/ImagingStudy",
         "/fhir/DiagnosticReport" => "/fhir/DiagnosticReport",
+        "/api/inference/models" => "/api/inference/models",
         "/wado" => "/wado",
         p if p.starts_with("/dicomweb/workitems/") => {
             if p.ends_with("/state") {
@@ -100,6 +101,8 @@ pub fn classify_http_route(path: &str) -> &'static str {
                 "/api/studies/{study}/series/{series}/frames-manifest"
             } else if p.ends_with("/segmentations/nifti") {
                 "/api/studies/{study}/series/{series}/segmentations/nifti"
+            } else if p.ends_with("/inference") {
+                "/api/studies/{study}/series/{series}/inference"
             } else if p.ends_with("/segmentations") {
                 "/api/studies/{study}/series/{series}/segmentations"
             } else if p.ends_with("/nifti") {
@@ -273,6 +276,7 @@ pub struct AppMetrics {
     ups_transitions_total: RwLock<BTreeMap<(&'static str, &'static str), u64>>,
     sse_clients_active: AtomicI64,
     sse_events_sent_total: AtomicU64,
+    inference_runs_total: RwLock<BTreeMap<(String, &'static str), u64>>,
 }
 
 impl Default for AppMetrics {
@@ -320,6 +324,7 @@ impl AppMetrics {
             ups_transitions_total: RwLock::new(BTreeMap::new()),
             sse_clients_active: AtomicI64::new(0),
             sse_events_sent_total: AtomicU64::new(0),
+            inference_runs_total: RwLock::new(BTreeMap::new()),
         }
     }
 
@@ -475,6 +480,12 @@ impl AppMetrics {
 
     pub fn record_sse_event_sent(&self) {
         self.sse_events_sent_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_inference_run(&self, model: &str, outcome: &'static str) {
+        if let Ok(mut map) = self.inference_runs_total.write() {
+            *map.entry((model.to_string(), outcome)).or_insert(0) += 1;
+        }
     }
 
     /// Renders all counters, gauges, and latency histograms in Prometheus text exposition format (`0.0.4`).
@@ -863,6 +874,21 @@ impl AppMetrics {
             "dicom_lance_sse_events_sent_total {}",
             self.sse_events_sent_total.load(Ordering::Relaxed)
         );
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_inference_runs_total Total AI inference runs by model ID and outcome."
+        );
+        let _ = writeln!(out, "# TYPE dicom_lance_inference_runs_total counter");
+        if let Ok(map) = self.inference_runs_total.read() {
+            for ((model, outcome), count) in map.iter() {
+                let model_escaped = escape_prom_label_value(model);
+                let _ = writeln!(
+                    out,
+                    "dicom_lance_inference_runs_total{{model=\"{model_escaped}\",outcome=\"{outcome}\"}} {count}"
+                );
+            }
+        }
 
         if let Some(st) = stats {
             let _ = writeln!(

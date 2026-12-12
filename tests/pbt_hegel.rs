@@ -3662,3 +3662,104 @@ fn pbt_parquet_cohort_export_roundtrip(tc: TestCase) {
     let batches: Vec<arrow_array::RecordBatch> = reader.collect::<Result<Vec<_>, _>>().unwrap();
     assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
 }
+
+#[hegel::test(test_cases = 20)]
+fn pbt_ai_inference_connected_component_and_radiomics_invariants(tc: TestCase) {
+    use dicom_lance::inference::{
+        run_builtin_inference, InferenceConfig, InferenceRequest, MODEL_CT_NODULE,
+        MODEL_RADIOMICS_QC,
+    };
+    use dicom_lance::nifti::NiftiSliceInput;
+
+    let lesion_hu = tc.draw(gs::integers::<i16>().min_value(-150).max_value(200));
+    let bg_hu = tc.draw(gs::integers::<i16>().min_value(-950).max_value(-650));
+    let mut slices = Vec::with_capacity(4);
+    for z in 0..4 {
+        let mut bytes = Vec::with_capacity(12 * 12 * 2);
+        for y in 0..12 {
+            for x in 0..12 {
+                let inside = (4..=6).contains(&x) && (4..=6).contains(&y) && (1..=2).contains(&z);
+                let val: i16 = if inside { lesion_hu } else { bg_hu };
+                bytes.extend_from_slice(&val.to_le_bytes());
+            }
+        }
+        slices.push(NiftiSliceInput {
+            sop_instance_uid: format!("1.2.826.0.1.555.1.{z}"),
+            sop_class_uid: "1.2.840.10008.5.1.4.1.1.2".to_string(),
+            rows: 12,
+            columns: 12,
+            samples_per_pixel: 1,
+            bits_allocated: 16,
+            pixel_representation: 1,
+            rescale_slope: 1.0,
+            rescale_intercept: 0.0,
+            pixel_spacing_row_mm: 1.0,
+            pixel_spacing_col_mm: 1.0,
+            slice_thickness: 2.0,
+            ipp: [0.0, 0.0, f64::from(z) * 2.0],
+            iop: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            bytes,
+        });
+    }
+
+    let series = SeriesSummary {
+        study_instance_uid: "1.2.826.0.1.555".to_string(),
+        series_instance_uid: "1.2.826.0.1.555.1".to_string(),
+        patient_id: "PAT-INF".to_string(),
+        patient_name: "Inf^PBT".to_string(),
+        accession_number: "ACC-INF".to_string(),
+        study_date: "20261212".to_string(),
+        study_description: "CT Inference PBT".to_string(),
+        modality: "CT".to_string(),
+        body_part_examined: "CHEST".to_string(),
+        series_number: 1,
+        series_description: "Thin CT".to_string(),
+        instance_count: 4,
+        frame_count: 4,
+        rows: 12,
+        columns: 12,
+        spacing_x_mm: 1.0,
+        spacing_y_mm: 1.0,
+        spacing_z_mm: 2.0,
+        window_center_default: -600.0,
+        window_width_default: 1500.0,
+        is_volumetric: true,
+        sr_text: String::new(),
+        cohort_tags: vec![],
+        thumbnail_url: None,
+        score: None,
+    };
+
+    let res = run_builtin_inference(
+        &series,
+        &slices,
+        &InferenceRequest {
+            model_id: Some(MODEL_CT_NODULE.to_string()),
+            min_hu: Some(-300.0),
+            max_hu: Some(300.0),
+            ..Default::default()
+        },
+        &InferenceConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(res.findings.len(), 1);
+    assert_eq!(res.findings[0].voxel_count, 3 * 3 * 2);
+    assert!((res.findings[0].mean_value - f64::from(lesion_hu)).abs() < 1e-3);
+    assert_eq!(
+        res.mask_volume_u8.as_ref().unwrap().len(),
+        12 * 12 * 4
+    );
+
+    let qc = run_builtin_inference(
+        &series,
+        &slices,
+        &InferenceRequest {
+            model_id: Some(MODEL_RADIOMICS_QC.to_string()),
+            ..Default::default()
+        },
+        &InferenceConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(qc.findings[0].voxel_count, 12 * 12 * 4);
+    assert!(qc.mask_volume_u8.is_none());
+}

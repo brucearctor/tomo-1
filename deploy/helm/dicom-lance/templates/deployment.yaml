@@ -90,6 +90,17 @@ spec:
             - name: WORKLIST_PATH
               value: {{ .Values.ups.worklistPath | quote }}
             {{- end }}
+            {{- if .Values.inference.url }}
+            - name: INFERENCE_URL
+              value: {{ .Values.inference.url | quote }}
+            {{- if .Values.inference.token }}
+            - name: INFERENCE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "dicom-lance.secretName" . }}
+                  key: INFERENCE_TOKEN
+            {{- end }}
+            {{- end }}
             {{- if .Values.dimse.enabled }}
             - name: DIMSE_PORT
               value: {{ .Values.dimse.port | quote }}

@@ -48,6 +48,10 @@ ups:
   autoLabel: "AI_TRIAGE"
   worklistPath: ""
 
+inference:
+  url: ""
+  token: ""
+
 dimse:
   enabled: true
   port: 11112

@@ -52,6 +52,10 @@ use crate::fhir::{
     build_capability_statement, build_diagnostic_report, build_imaging_study,
     build_searchset_bundle, fhir_operation_outcome, match_fhir_date_param, FHIR_JSON_CONTENT_TYPE,
 };
+use crate::inference::{
+    available_models, execute_inference, mask_u8_to_decoded_nifti, InferenceConfig,
+    InferenceError, InferenceRequest, MODEL_RADIOMICS_QC,
+};
 use crate::jobs::{JobCancelError, JobKind, JobManager};
 use crate::metrics::{
     audit_auth_failure, audit_auth_forbidden, audit_bulk_tags_updated, audit_cohort_export,
@@ -81,7 +85,9 @@ use crate::sql::{
     execute_store_sql, format_sql_result_csv, SqlQueryError, StoreSqlOptions, DEFAULT_SQL_MAX_ROWS,
     DEFAULT_SQL_TIMEOUT_MS,
 };
-use crate::sr::{build_tid1500_measurement_sr, MeasurementSrRequest};
+use crate::sr::{
+    build_tid1500_measurement_sr, MeasurementInput, MeasurementSrRequest, MeasurementToolKind,
+};
 use crate::store::{
     validate_cohort_tag, validate_sql_literal, DicomLanceStore, IngestReport, MaintenanceOptions,
     ProgressCallback, ReembedOptions, RenderedFrameBlob, ResolvedFrameHandle,
@@ -119,6 +125,7 @@ pub struct ServerConfig {
     pub ups_auto_enqueue: bool,
     pub ups_auto_label: String,
     pub ups_worklist_path: Option<PathBuf>,
+    pub inference: InferenceConfig,
 }
 
 impl ServerConfig {
@@ -161,6 +168,7 @@ impl Default for ServerConfig {
             ups_auto_enqueue: false,
             ups_auto_label: "AI_TRIAGE".to_string(),
             ups_worklist_path: None,
+            inference: InferenceConfig::default(),
         }
     }
 }
@@ -237,6 +245,18 @@ impl From<UpsError> for ApiError {
             UpsError::BadRequest(msg) => Self::BadRequest(msg),
             UpsError::NotFound(msg) => Self::NotFound(msg),
             UpsError::Conflict(msg) => Self::Conflict(msg),
+        }
+    }
+}
+
+impl From<InferenceError> for ApiError {
+    fn from(err: InferenceError) -> Self {
+        match err {
+            InferenceError::BadRequest(msg) | InferenceError::UnknownModel(msg) => {
+                Self::BadRequest(msg)
+            }
+            InferenceError::RemoteFailed(msg) => Self::BadGateway(msg),
+            InferenceError::Volume(e) => Self::from(*e),
         }
     }
 }
@@ -740,6 +760,11 @@ pub fn build_router_with_metrics_jobs_audit_and_webhooks(
         .route(
             "/api/studies/{study}/series/{series}/segmentations/nifti",
             post(import_nifti_segmentation),
+        )
+        .route("/api/inference/models", get(list_inference_models))
+        .route(
+            "/api/studies/{study}/series/{series}/inference",
+            post(run_series_inference),
         )
         .route(
             "/api/studies/{study}/series/{series}/measurements/sr",
@@ -2819,6 +2844,308 @@ async fn import_nifti_segmentation(
     );
 
     Ok((StatusCode::CREATED, Json(result)).into_response())
+}
+
+#[derive(Debug, Serialize)]
+struct InferenceRunResponse {
+    model_id: String,
+    study_instance_uid: String,
+    series_instance_uid: String,
+    findings: Vec<crate::inference::DetectedFinding>,
+    summary_text: String,
+    execution_ms: u64,
+    seg_series_instance_uid: Option<String>,
+    sr_series_instance_uid: Option<String>,
+    workitem_uid: Option<String>,
+    workitem_state: Option<String>,
+}
+
+async fn list_inference_models(State(state): State<AppState>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "models": available_models(&state.config.inference),
+    }))
+}
+
+async fn run_series_inference(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    AxumPath((study, series)): AxumPath<(String, String)>,
+    body: Option<Json<InferenceRequest>>,
+) -> Result<Response, ApiError> {
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let workitem_uid = req
+        .workitem_uid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if let Some(uid) = workitem_uid.as_deref() {
+        let existing = state
+            .worklist
+            .get(uid)
+            .ok_or_else(|| ApiError::NotFound(format!("UPS workitem not found: {uid}")))?;
+        if !existing.state.is_open() {
+            return Err(ApiError::Conflict(format!(
+                "UPS workitem {uid} is already in terminal state {}",
+                existing.state.as_str()
+            )));
+        }
+    }
+
+    let (ref_series, ref_slices) = state
+        .store
+        .read_series_volume_for_nifti(&study, &series)
+        .await?;
+    let slice_sops: Vec<String> = ref_slices
+        .iter()
+        .map(|s| s.sop_instance_uid.clone())
+        .collect();
+
+    let inf = execute_inference(
+        &state.config.inference,
+        ref_series.clone(),
+        ref_slices.clone(),
+        req.clone(),
+    )
+    .await?;
+
+    let deid = effective_deid(&state.config.deid, req.deidentify);
+    let mut seg_series_instance_uid: Option<String> = None;
+    let mut sr_series_instance_uid: Option<String> = None;
+
+    if req.create_seg.unwrap_or(true) {
+        if let Some(mask_u8) = inf.mask_volume_u8.clone() {
+            let mut labels = BTreeMap::new();
+            for (idx, finding) in inf.findings.iter().enumerate() {
+                labels.insert((idx + 1) as u16, finding.label.clone());
+            }
+            let seg_desc = format!("AI {} SEG", inf.model_id);
+            let seg_dims = inf.dims;
+            let ref_series_c = ref_series.clone();
+            let ref_slices_c = ref_slices.clone();
+            let deid_c = deid.clone();
+
+            let parsed_seg = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
+                let decoded = mask_u8_to_decoded_nifti(seg_dims, mask_u8);
+                let (dcm_bytes, _) = build_dicom_seg_from_nifti_mask(
+                    &decoded,
+                    &ref_series_c,
+                    &ref_slices_c,
+                    &NiftiSegImportOptions {
+                        series_description: Some(seg_desc),
+                        labels,
+                    },
+                )?;
+                Ok(parse_dicom_instances_with_deid(
+                    &[Bytes::from(dcm_bytes)],
+                    deid_c.as_ref(),
+                )?)
+            })
+            .await
+            .map_err(|e| ApiError::BadRequest(e.to_string()))??;
+
+            let created_seg_uid = parsed_seg
+                .first()
+                .map(|p| p.series.series_instance_uid.clone());
+            let seg_report = state.store.ingest(&parsed_seg).await?;
+            state
+                .metrics
+                .record_ingest(seg_report.series_ingested, seg_report.frames_ingested);
+            state.metrics.record_nifti_seg_import();
+            seg_series_instance_uid = created_seg_uid.clone();
+
+            if let Some(uid) = created_seg_uid {
+                emit_domain_event(
+                    &state,
+                    "seg.imported",
+                    serde_json::json!({
+                        "study_instance_uid": ref_series.study_instance_uid,
+                        "referenced_series_uid": ref_series.series_instance_uid,
+                        "seg_series_instance_uid": uid,
+                        "source": "ai_inference",
+                        "model_id": inf.model_id,
+                    }),
+                );
+            }
+        }
+    }
+
+    if req.create_sr.unwrap_or(true) {
+        let mut measurements: Vec<MeasurementInput> = inf
+            .findings
+            .iter()
+            .map(|f| MeasurementInput {
+                tool: if inf.model_id == MODEL_RADIOMICS_QC {
+                    MeasurementToolKind::EllipticalROI
+                } else {
+                    MeasurementToolKind::Length
+                },
+                label: f.label.clone(),
+                sop_instance_uid: slice_sops.get(f.slice_index).cloned(),
+                frame_number: Some(1),
+                slice_z_mm: Some(f.centroid_z_mm),
+                length_mm: (inf.model_id != MODEL_RADIOMICS_QC).then_some(f.max_diameter_mm),
+                width_mm: None,
+                area_mm2: Some(f.volume_mm3),
+                mean_hu: Some(f.mean_value),
+                std_dev_hu: Some(f.std_dev),
+                unit: Some(
+                    if ref_series.modality.eq_ignore_ascii_case("CT") {
+                        "HU"
+                    } else {
+                        "intensity"
+                    }
+                    .to_string(),
+                ),
+                points_world: Vec::new(),
+            })
+            .collect();
+
+        if measurements.is_empty() {
+            measurements.push(MeasurementInput {
+                tool: MeasurementToolKind::EllipticalROI,
+                label: format!("AI {} Summary", inf.model_id),
+                sop_instance_uid: slice_sops.first().cloned(),
+                frame_number: Some(1),
+                slice_z_mm: ref_slices.first().map(|s| s.ipp[2]),
+                length_mm: None,
+                width_mm: None,
+                area_mm2: Some(0.0),
+                mean_hu: Some(0.0),
+                std_dev_hu: Some(0.0),
+                unit: Some("HU".to_string()),
+                points_world: Vec::new(),
+            });
+        }
+
+        let sr_req = MeasurementSrRequest {
+            series_description: Some(format!("AI {} Report (TID 1500)", inf.model_id)),
+            findings_note: Some(inf.summary_text.clone()),
+            measurements,
+            deidentify: req.deidentify,
+        };
+        let parent_for_sr = ref_series.clone();
+        let deid_c = deid.clone();
+        let parsed_sr = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
+            let generated =
+                build_tid1500_measurement_sr(&parent_for_sr, &sr_req).map_err(ApiError::BadRequest)?;
+            Ok(parse_dicom_instances_with_deid(
+                &[Bytes::from(generated.dcm_bytes)],
+                deid_c.as_ref(),
+            )?)
+        })
+        .await
+        .map_err(|e| ApiError::BadRequest(e.to_string()))??;
+
+        let created_sr_uid = parsed_sr
+            .first()
+            .map(|p| p.series.series_instance_uid.clone());
+        let sr_report = state.store.ingest(&parsed_sr).await?;
+        state
+            .metrics
+            .record_ingest(sr_report.series_ingested, sr_report.frames_ingested);
+        sr_series_instance_uid = created_sr_uid.clone();
+
+        if let Some(uid) = created_sr_uid {
+            emit_domain_event(
+                &state,
+                "sr.created",
+                serde_json::json!({
+                    "study_instance_uid": ref_series.study_instance_uid,
+                    "series_instance_uid": uid,
+                    "source": "ai_inference",
+                    "model_id": inf.model_id,
+                }),
+            );
+        }
+    }
+
+    if seg_series_instance_uid.is_some() || sr_series_instance_uid.is_some() {
+        state.store.invalidate_cache().await;
+    }
+
+    let mut final_workitem_state: Option<String> = None;
+    if let Some(uid) = workitem_uid.as_deref() {
+        if let Some(cur) = state.worklist.get(uid) {
+            let txn = if cur.state == UpsState::Scheduled {
+                let claimed = state.worklist.change_state(
+                    uid,
+                    ChangeUpsStateRequest {
+                        state: "IN PROGRESS".to_string(),
+                        transaction_uid: None,
+                        assigned_to: Some(inf.model_id.clone()),
+                        output_summary: None,
+                        cancellation_reason: None,
+                    },
+                    false,
+                )?;
+                claimed.transaction_uid
+            } else {
+                cur.transaction_uid
+            };
+            let completed = state.worklist.change_state(
+                uid,
+                ChangeUpsStateRequest {
+                    state: "COMPLETED".to_string(),
+                    transaction_uid: txn,
+                    assigned_to: Some(inf.model_id.clone()),
+                    output_summary: Some(inf.summary_text.clone()),
+                    cancellation_reason: None,
+                },
+                false,
+            )?;
+            record_ups_updated_audit_and_webhook(
+                &state,
+                auth_ext.as_ref().map(|Extension(c)| c),
+                &completed,
+            );
+            final_workitem_state = Some(completed.state.as_str().to_string());
+        }
+    }
+
+    state.metrics.record_inference_run(&inf.model_id, "ok");
+    state.audit.record(
+        "inference_run",
+        "ok",
+        auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "model_id": inf.model_id,
+            "study_instance_uid": ref_series.study_instance_uid,
+            "series_instance_uid": ref_series.series_instance_uid,
+            "findings_count": inf.findings.len(),
+            "seg_series_instance_uid": seg_series_instance_uid,
+            "sr_series_instance_uid": sr_series_instance_uid,
+            "workitem_uid": workitem_uid,
+        }),
+    );
+    emit_domain_event(
+        &state,
+        "inference.completed",
+        serde_json::json!({
+            "model_id": inf.model_id,
+            "study_instance_uid": ref_series.study_instance_uid,
+            "series_instance_uid": ref_series.series_instance_uid,
+            "findings_count": inf.findings.len(),
+            "seg_series_instance_uid": seg_series_instance_uid,
+            "sr_series_instance_uid": sr_series_instance_uid,
+            "workitem_uid": workitem_uid,
+        }),
+    );
+
+    Ok(Json(InferenceRunResponse {
+        model_id: inf.model_id,
+        study_instance_uid: ref_series.study_instance_uid,
+        series_instance_uid: ref_series.series_instance_uid,
+        findings: inf.findings,
+        summary_text: inf.summary_text,
+        execution_ms: inf.execution_ms,
+        seg_series_instance_uid,
+        sr_series_instance_uid,
+        workitem_uid,
+        workitem_state: final_workitem_state,
+    })
+    .into_response())
 }
 
 async fn create_measurement_sr(

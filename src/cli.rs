@@ -321,6 +321,14 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
+    let mut inference_url = std::env::var("INFERENCE_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut inference_token = std::env::var("INFERENCE_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let mut cors_origins: Vec<String> = std::env::var("CORS_ORIGINS")
         .ok()
         .map(|raw| {
@@ -580,6 +588,18 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(v) = args.next() {
                     let trimmed = v.trim().to_string();
                     ups_worklist_path = (!trimmed.is_empty()).then(|| PathBuf::from(trimmed));
+                }
+            }
+            "--inference-url" => {
+                if let Some(v) = args.next() {
+                    let trimmed = v.trim().to_string();
+                    inference_url = (!trimmed.is_empty()).then_some(trimmed);
+                }
+            }
+            "--inference-token" => {
+                if let Some(v) = args.next() {
+                    let trimmed = v.trim().to_string();
+                    inference_token = (!trimmed.is_empty()).then_some(trimmed);
                 }
             }
             "--cors-origin" => {
@@ -938,6 +958,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         ups_auto_enqueue,
         ups_auto_label,
         ups_worklist_path,
+        inference: crate::inference::InferenceConfig {
+            remote_url: inference_url,
+            remote_token: inference_token,
+            timeout_secs: 30,
+        },
     };
     tracing::info!(
         auth_enabled = server_config.auth_enabled(),

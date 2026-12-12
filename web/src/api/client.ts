@@ -1682,3 +1682,82 @@ export function buildAuditLogCsv(entries: AuditEntry[]): string {
   });
   return `${[header, ...rows].join('\n')}\n`;
 }
+
+export interface InferenceModelDescriptor {
+  id: string;
+  name: string;
+  kind: 'builtin_cpu' | 'http_nifti';
+  modalities: string[];
+  description: string;
+  outputs: string[];
+}
+
+export interface InferenceFinding {
+  label: string;
+  voxel_count: number;
+  volume_mm3: number;
+  max_diameter_mm: number;
+  mean_value: number;
+  std_dev: number;
+  centroid_z_mm: number;
+  slice_index: number;
+}
+
+export interface InferenceRunRequest {
+  model_id?: string;
+  workitem_uid?: string;
+  min_hu?: number;
+  max_hu?: number;
+  z_threshold?: number;
+  segment_label?: string;
+  create_seg?: boolean;
+  create_sr?: boolean;
+  deidentify?: boolean;
+}
+
+export interface InferenceRunResponse {
+  model_id: string;
+  study_instance_uid: string;
+  series_instance_uid: string;
+  findings: InferenceFinding[];
+  summary_text: string;
+  execution_ms: number;
+  seg_series_instance_uid: string | null;
+  sr_series_instance_uid: string | null;
+  workitem_uid: string | null;
+  workitem_state: string | null;
+}
+
+export async function fetchInferenceModels(): Promise<InferenceModelDescriptor[]> {
+  const res = await apiFetch('/api/inference/models', {
+    headers: { Accept: 'application/json' },
+  });
+  if (!res.ok) {
+    throw new Error(`Failed loading AI models (${res.status})`);
+  }
+  const json = (await res.json()) as { models?: InferenceModelDescriptor[] };
+  return json.models ?? [];
+}
+
+export async function runSeriesInference(
+  studyUid: string,
+  seriesUid: string,
+  req: InferenceRunRequest = {},
+): Promise<InferenceRunResponse> {
+  const res = await apiFetch(
+    `/api/studies/${encodeURIComponent(studyUid)}/series/${encodeURIComponent(seriesUid)}/inference`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify(req),
+    },
+  );
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`AI inference failed (${res.status}): ${body}`);
+  }
+  return (await res.json()) as InferenceRunResponse;
+}

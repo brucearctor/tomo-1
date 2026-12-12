@@ -23,6 +23,7 @@ import {
   downloadStudyZip,
   fetchAuditLog,
   fetchDatasetVersions,
+  fetchInferenceModels,
   fetchInstanceWadoMetadata,
   fetchJob,
   fetchJobs,
@@ -38,6 +39,7 @@ import {
   routeStudyToPacs,
   runLakehouseSql,
   runRetentionPolicy,
+  runSeriesInference,
   searchByImage,
   type SegmentationMetadata,
   setAuthToken,
@@ -1558,6 +1560,89 @@ describe('DICOM Lance API helpers', () => {
     const res = await previewDeidPolicy({ profile: 'basic', dicom_json: {} });
     expect(res.removed_count).toBe(1);
     expect(fetchMock).toHaveBeenCalledWith('/api/deid/preview', expect.anything());
+  });
+
+  it('lists AI inference models and executes series inference via REST API', async () => {
+    const fetchMock = vi
+      .fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Response(
+          JSON.stringify({
+            models: [
+              {
+                id: 'ct-nodule-detector-v1',
+                name: 'CT Nodule Detector',
+                kind: 'builtin_cpu',
+                modalities: ['CT'],
+                description: '3D nodule detector',
+                outputs: ['DICOM SEG', 'TID 1500 SR'],
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            models: [
+              {
+                id: 'ct-nodule-detector-v1',
+                name: 'CT Nodule Detector',
+                kind: 'builtin_cpu',
+                modalities: ['CT'],
+                description: '3D nodule detector',
+                outputs: ['DICOM SEG', 'TID 1500 SR'],
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            model_id: 'ct-nodule-detector-v1',
+            study_instance_uid: '1.2.3',
+            series_instance_uid: '1.2.3.1',
+            findings: [
+              {
+                label: 'AI Candidate Lesion',
+                voxel_count: 48,
+                volume_mm3: 96.0,
+                max_diameter_mm: 6.0,
+                mean_value: 50.0,
+                std_dev: 0.0,
+                centroid_z_mm: -22.5,
+                slice_index: 2,
+              },
+            ],
+            summary_text: 'Detected 1 lesion',
+            execution_ms: 14,
+            seg_series_instance_uid: '1.2.3.99',
+            sr_series_instance_uid: '1.2.3.100',
+            workitem_uid: '1.2.3.500',
+            workitem_state: 'COMPLETED',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const models = await fetchInferenceModels();
+    expect(models).toHaveLength(1);
+    expect(models[0].id).toBe('ct-nodule-detector-v1');
+
+    const run = await runSeriesInference('1.2.3', '1.2.3.1', {
+      model_id: 'ct-nodule-detector-v1',
+      workitem_uid: '1.2.3.500',
+    });
+    expect(run.seg_series_instance_uid).toBe('1.2.3.99');
+    expect(run.sr_series_instance_uid).toBe('1.2.3.100');
+    expect(run.workitem_state).toBe('COMPLETED');
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/studies/1.2.3/series/1.2.3.1/inference',
+      expect.objectContaining({ method: 'POST' }),
+    );
   });
 
   afterEach(() => {
