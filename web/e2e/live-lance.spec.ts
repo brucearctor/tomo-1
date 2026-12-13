@@ -35,12 +35,14 @@ async function sampleCanvasStats(page: Page) {
         return { width: w, height: h, nonBlack: 0, buckets: 0 };
       }
       const img = ctx.getImageData(0, 0, w, h).data;
+      const isSegOverlay = canvas.dataset.testid?.includes('seg-overlay') ?? false;
       let nonBlack = 0;
       const seen = new Set<number>();
-      const step = Math.max(4, Math.floor((w * h) / 4000) * 4);
+      const step = isSegOverlay ? 4 : Math.max(4, Math.floor((w * h) / 4000) * 4);
       for (let i = 0; i < img.length; i += step) {
         const lum = img[i] + img[i + 1] + img[i + 2];
-        if (lum > 18) nonBlack += 1;
+        const visible = isSegOverlay ? img[i + 3] > 0 && lum > 18 : lum > 18;
+        if (visible) nonBlack += 1;
         seen.add(Math.floor(img[i] / 16));
       }
       return { width: w, height: h, nonBlack, buckets: seen.size };
