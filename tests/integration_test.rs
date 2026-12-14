@@ -6936,14 +6936,7 @@ async fn test_v011_deid_zip_export_series_archive_and_wado_thumbnails() {
         .any(|e| e.event == "series_archive_export" && e.details["deidentified"] == true));
 }
 
-#[tokio::test]
-async fn test_v012_oidc_jwks_jwt_rbac_and_claims() {
-    use axum::routing::get;
-    use dicom_lance::audit::AuditSink;
-    use dicom_lance::jobs::JobManager;
-    use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
-
-    const TEST_RSA_PRIVATE_PEM_K1: &str = "\
+const TEST_RSA_PRIVATE_PEM_K1: &str = "\
 -----BEGIN PRIVATE KEY-----
 MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDgg06tXiKJNZdh
 3tfSnMpi/JGBsrJOx73+CP/tX+7UZs8r+mBzi4PvAhElXW33b4k3G4jm+XRGP5YH
@@ -6973,8 +6966,15 @@ BKK/4SJlKfGuNRrU4uhUrkBXONPDbW79AtyX/B4gh9OFimka4AoUBUtNUBBMPbN5
 qUiHabvQ8abWfKoYcbRuEIo=
 -----END PRIVATE KEY-----";
 
-    const TEST_RSA_N_K1: &str = "\
+const TEST_RSA_N_K1: &str = "\
 4INOrV4iiTWXYd7X0pzKYvyRgbKyTse9_gj_7V_u1GbPK_pgc4uD7wIRJV1t92-JNxuI5vl0Rj-WB02Ip0VPQFlSSbWnAMQ2c80EznkgrP7lv_flbDWv-DtzFEmnR-G1U2xlZraxugWiV_mOnlMo_-tYu28t8VXEkZ8zg-GxPCK8ftPRZzdZvgvrdSmTBZ8WVDFKshaxdKAA9R6HBAiw-hn24vo4rKWpi6u5TZ6kU8kOTNr7fWR_GdFTRLtkiTmNLJyS_J3cH1EcSvNFIMaXxb-1byrhCLFwkhuimk4gFaRrRXjD02TjLzDfPG2k_xQ3y7iP2xfwiNgDBilAHeR1tQ";
+
+#[tokio::test]
+async fn test_v012_oidc_jwks_jwt_rbac_and_claims() {
+    use axum::routing::get;
+    use dicom_lance::audit::AuditSink;
+    use dicom_lance::jobs::JobManager;
+    use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 
     // Start ephemeral mock OIDC IdP exposing discovery + JWKS
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7029,6 +7029,8 @@ qUiHabvQ8abWfKoYcbRuEIo=
             role_claim: "realm_access.roles".to_string(),
             default_role: None,
             jwks_cache_ttl_secs: 300,
+            tenant_claim: None,
+            expected_tenant: None,
         }),
         ..Default::default()
     };
@@ -11262,4 +11264,131 @@ async fn m03_route_study_outbound_stow_rs_loopback() {
     assert!(prom.contains("dicom_lance_study_routes_total{outcome=\"success\"} 1"));
 
     dst_task.abort();
+}
+
+#[tokio::test]
+async fn m05_oidc_tenant_claim_enforcement_allows_matching_and_rejects_mismatch() {
+    use jsonwebtoken::{Algorithm as JwtAlg, EncodingKey, Header as JwtHeader};
+
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(DicomLanceStore::new(tmp.path()));
+
+    let jwks_doc = serde_json::json!({
+        "keys": [{
+            "kty": "RSA",
+            "use": "sig",
+            "alg": "RS256",
+            "kid": "k1",
+            "n": TEST_RSA_N_K1,
+            "e": "AQAB"
+        }]
+    });
+    let jwks: jsonwebtoken::jwk::JwkSet = serde_json::from_value(jwks_doc).unwrap();
+    let cfg = OidcConfig {
+        issuer: "https://idp.example.org".to_string(),
+        audience: Some("tomo-api".to_string()),
+        jwks_url: None,
+        role_claim: "roles".to_string(),
+        default_role: None,
+        jwks_cache_ttl_secs: 300,
+        tenant_claim: Some("tenant_slug".to_string()),
+        expected_tenant: Some("east-clinic".to_string()),
+    };
+    let verifier = dicom_lance::auth::OidcVerifier::with_static_jwks(cfg.clone(), jwks);
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let rsa_key = EncodingKey::from_rsa_pem(TEST_RSA_PRIVATE_PEM_K1.as_bytes()).unwrap();
+    let mut header = JwtHeader::new(JwtAlg::RS256);
+    header.kid = Some("k1".to_string());
+
+    let mint = |tenant: Option<&str>| {
+        let mut claims = serde_json::json!({
+            "iss": "https://idp.example.org",
+            "aud": "tomo-api",
+            "sub": "user-tenant-check",
+            "exp": now + 600,
+            "roles": ["read"],
+        });
+        if let Some(t) = tenant {
+            claims["tenant_slug"] = serde_json::Value::String(t.to_string());
+        }
+        jsonwebtoken::encode(&header, &claims, &rsa_key).unwrap()
+    };
+
+    let ok_tok = mint(Some("east-clinic"));
+    let (role, _) = verifier.verify_token(&ok_tok).await.unwrap();
+    assert_eq!(role, dicom_lance::auth::Role::Read);
+
+    let wrong_tok = mint(Some("west-clinic"));
+    assert!(matches!(
+        verifier.verify_token(&wrong_tok).await,
+        Err(dicom_lance::auth::OidcAuthError::TenantMismatch { .. })
+    ));
+
+    let missing_tok = mint(None);
+    assert!(matches!(
+        verifier.verify_token(&missing_tok).await,
+        Err(dicom_lance::auth::OidcAuthError::TenantMismatch { .. })
+    ));
+
+    // HTTP middleware integration check -> 403 Forbidden on TenantMismatch
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let jwks_router = Router::new().route(
+        "/jwks.json",
+        axum::routing::get(|| async {
+            Json(serde_json::json!({
+                "keys": [{
+                    "kty": "RSA",
+                    "use": "sig",
+                    "alg": "RS256",
+                    "kid": "k1",
+                    "n": TEST_RSA_N_K1,
+                    "e": "AQAB"
+                }]
+            }))
+        }),
+    );
+    let idp_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, jwks_router).await;
+    });
+
+    let server_cfg = ServerConfig {
+        oidc: Some(OidcConfig {
+            jwks_url: Some(format!("http://{addr}/jwks.json")),
+            ..cfg
+        }),
+        ..ServerConfig::default()
+    };
+    let app = build_router_with_config(store, None, server_cfg);
+
+    let resp_wrong = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/stats")
+                .header(header::AUTHORIZATION, format!("Bearer {wrong_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_wrong.status(), StatusCode::FORBIDDEN);
+
+    let resp_ok = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/stats")
+                .header(header::AUTHORIZATION, format!("Bearer {ok_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_ok.status(), StatusCode::OK);
+
+    idp_task.abort();
 }

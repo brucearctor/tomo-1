@@ -437,6 +437,31 @@ async fn require_bearer_auth(
                     )
                     .into_response();
                 }
+                Err(OidcAuthError::TenantMismatch {
+                    actor_fingerprint, ..
+                }) => {
+                    let auth_ctx = AuthContext {
+                        role: Role::Read,
+                        actor_fingerprint: Some(actor_fingerprint),
+                        auth_enabled: true,
+                    };
+                    state.metrics.record_auth_forbidden();
+                    audit_auth_forbidden(&method, route, "none", "tenant_claim");
+                    state.audit.record(
+                        "auth_forbidden",
+                        "denied",
+                        Some(&auth_ctx),
+                        serde_json::json!({
+                            "method": method,
+                            "route": route,
+                            "reason": "oidc_tenant_mismatch",
+                        }),
+                    );
+                    return ApiError::Forbidden(
+                        "forbidden: OIDC token tenant claim mismatch".to_string(),
+                    )
+                    .into_response();
+                }
                 Err(OidcAuthError::InvalidToken(_)) => {}
             }
         }

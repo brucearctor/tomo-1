@@ -184,6 +184,8 @@ pub struct OidcConfig {
     pub role_claim: String,
     pub default_role: Option<Role>,
     pub jwks_cache_ttl_secs: u64,
+    pub tenant_claim: Option<String>,
+    pub expected_tenant: Option<String>,
 }
 
 impl OidcConfig {
@@ -195,6 +197,8 @@ impl OidcConfig {
             role_claim: "roles".to_string(),
             default_role: None,
             jwks_cache_ttl_secs: 300,
+            tenant_claim: None,
+            expected_tenant: None,
         }
     }
 }
@@ -205,6 +209,12 @@ pub enum OidcAuthError {
     InvalidToken(String),
     #[error("OIDC token missing recognized role claim")]
     MissingRole { actor_fingerprint: String },
+    #[error("OIDC token tenant claim mismatch")]
+    TenantMismatch {
+        actor_fingerprint: String,
+        expected: String,
+        actual: Option<String>,
+    },
 }
 
 /// Computes a non-reversible audit identifier (`oidc:<12-hex>`) from an OIDC issuer + subject.
@@ -291,6 +301,53 @@ pub fn extract_oidc_role(
     }
 
     matched.or(default_role)
+}
+
+fn lookup_claim_value<'a>(
+    claims: &'a serde_json::Value,
+    claim_path: &str,
+) -> Option<&'a serde_json::Value> {
+    let trimmed = claim_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(direct) = claims.get(trimmed) {
+        return Some(direct);
+    }
+    let mut cursor = claims;
+    for segment in trimmed.split('.') {
+        cursor = cursor.get(segment)?;
+    }
+    Some(cursor)
+}
+
+fn claim_value_as_string(val: &serde_json::Value) -> Option<String> {
+    match val {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// Extracts a tenant identifier from OIDC JWT claims.
+/// Uses `tenant_claim` (top-level key first, then dotted path) if specified, or falls back
+/// to `tenant_slug` then `tenant_id`.
+pub fn extract_oidc_tenant(
+    claims: &serde_json::Value,
+    tenant_claim: Option<&str>,
+) -> Option<String> {
+    if let Some(path) = tenant_claim.map(str::trim).filter(|s| !s.is_empty()) {
+        return lookup_claim_value(claims, path).and_then(claim_value_as_string);
+    }
+    for key in ["tenant_slug", "tenant_id"] {
+        if let Some(found) = lookup_claim_value(claims, key).and_then(claim_value_as_string) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 #[derive(Debug, Deserialize)]
@@ -498,6 +555,23 @@ impl OidcVerifier {
             .unwrap_or("unknown");
         let actor_fingerprint = oidc_actor_fingerprint(&self.config.issuer, subject);
 
+        if let Some(expected) = self
+            .config
+            .expected_tenant
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let actual = extract_oidc_tenant(&claims, self.config.tenant_claim.as_deref());
+            if actual.as_deref() != Some(expected) {
+                return Err(OidcAuthError::TenantMismatch {
+                    actor_fingerprint,
+                    expected: expected.to_string(),
+                    actual,
+                });
+            }
+        }
+
         let Some(role) =
             extract_oidc_role(&claims, &self.config.role_claim, self.config.default_role)
         else {
@@ -554,5 +628,36 @@ mod tests {
         assert_ne!(a, c);
         assert!(a.starts_with("oidc:"));
         assert_eq!(a.len(), 17);
+    }
+
+    #[test]
+    fn extract_oidc_tenant_supports_custom_nested_namespaced_and_default_claims() {
+        let nested = serde_json::json!({
+            "org": { "tenant": "east-clinic" },
+            "https://idp.example.org/tenant_slug": "west-clinic",
+            "tenant_id": "fallback-id"
+        });
+        assert_eq!(
+            extract_oidc_tenant(&nested, Some("org.tenant")).as_deref(),
+            Some("east-clinic")
+        );
+        assert_eq!(
+            extract_oidc_tenant(&nested, Some("https://idp.example.org/tenant_slug")).as_deref(),
+            Some("west-clinic")
+        );
+        assert_eq!(
+            extract_oidc_tenant(&nested, None).as_deref(),
+            Some("fallback-id")
+        );
+
+        let slug_first = serde_json::json!({
+            "tenant_slug": "primary-slug",
+            "tenant_id": "secondary-id"
+        });
+        assert_eq!(
+            extract_oidc_tenant(&slug_first, None).as_deref(),
+            Some("primary-slug")
+        );
+        assert_eq!(extract_oidc_tenant(&slug_first, Some("missing")), None);
     }
 }

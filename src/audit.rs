@@ -175,6 +175,99 @@ struct AuditFileState {
 pub struct AuditSink {
     path: Option<PathBuf>,
     state: Option<Mutex<AuditFileState>>,
+    stdout_json: bool,
+}
+
+fn is_redacted_phi_key(key: &str) -> bool {
+    matches!(
+        key,
+        "patient_id"
+            | "patient_name"
+            | "accession_number"
+            | "study_date"
+            | "study_time"
+            | "study_description"
+            | "series_description"
+            | "device_serial_number"
+            | "sr_text"
+    )
+}
+
+fn is_raw_uid_key(key: &str) -> bool {
+    matches!(
+        key,
+        "study_instance_uid"
+            | "series_instance_uid"
+            | "sop_instance_uid"
+            | "referenced_series_uid"
+            | "pr_series_instance_uid"
+            | "pr_sop_instance_uid"
+            | "sc_series_instance_uid"
+            | "sc_sop_instance_uid"
+            | "study_uids"
+    )
+}
+
+fn sanitize_uid_value(val: &serde_json::Value) -> serde_json::Value {
+    match val {
+        serde_json::Value::String(s) => serde_json::Value::String(format_sha256_hex(s.as_bytes())),
+        serde_json::Value::Array(items) => serde_json::Value::Array(
+            items
+                .iter()
+                .map(|v| match v {
+                    serde_json::Value::String(s) => {
+                        serde_json::Value::String(format_sha256_hex(s.as_bytes()))
+                    }
+                    other => sanitize_audit_details_zero_phi(other),
+                })
+                .collect(),
+        ),
+        other => sanitize_audit_details_zero_phi(other),
+    }
+}
+
+/// Strips HIPAA Safe-Harbor identifiers and converts raw DICOM UIDs into `<key>_sha256` digests
+/// for zero-PHI structured stdout audit logs.
+pub fn sanitize_audit_details_zero_phi(details: &serde_json::Value) -> serde_json::Value {
+    match details {
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                if is_redacted_phi_key(k) {
+                    out.insert(k.clone(), serde_json::Value::String("[REDACTED]".to_string()));
+                } else if is_raw_uid_key(k) {
+                    out.insert(format!("{k}_sha256"), sanitize_uid_value(v));
+                } else {
+                    out.insert(k.clone(), sanitize_audit_details_zero_phi(v));
+                }
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(sanitize_audit_details_zero_phi).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// Formats a zero-PHI structured JSON audit log line for container stdout collectors.
+pub fn format_stdout_audit_json(
+    timestamp_unix_ms: u64,
+    event: &str,
+    outcome: &str,
+    actor: Option<&AuthContext>,
+    details: &serde_json::Value,
+) -> String {
+    let record = serde_json::json!({
+        "audit_tier": "structured_stdout",
+        "timestamp_unix_ms": timestamp_unix_ms,
+        "event": event,
+        "outcome": outcome,
+        "actor_role": actor.map(|a| a.role.as_str()),
+        "actor_fingerprint": actor.and_then(|a| a.actor_fingerprint.as_deref()),
+        "details": sanitize_audit_details_zero_phi(details),
+    });
+    serde_json::to_string(&record).unwrap_or_default()
 }
 
 impl AuditSink {
@@ -182,7 +275,21 @@ impl AuditSink {
         Self {
             path: None,
             state: None,
+            stdout_json: false,
         }
+    }
+
+    pub fn stdout_json_only() -> Self {
+        Self {
+            path: None,
+            state: None,
+            stdout_json: true,
+        }
+    }
+
+    pub fn with_stdout_json(mut self, enabled: bool) -> Self {
+        self.stdout_json = enabled;
+        self
     }
 
     pub fn open(path: impl Into<PathBuf>) -> io::Result<Self> {
@@ -209,11 +316,12 @@ impl AuditSink {
                 next_seq,
                 prev_hash,
             })),
+            stdout_json: false,
         })
     }
 
     pub fn is_enabled(&self) -> bool {
-        self.state.is_some()
+        self.state.is_some() || self.stdout_json
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -227,6 +335,19 @@ impl AuditSink {
         actor: Option<&AuthContext>,
         details: serde_json::Value,
     ) {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+
+        if self.stdout_json {
+            let line = format_stdout_audit_json(now_ms, event, outcome, actor, &details);
+            if !line.is_empty() {
+                let mut stdout = io::stdout().lock();
+                let _ = writeln!(stdout, "{line}");
+            }
+        }
+
         let Some(lock) = &self.state else {
             return;
         };
@@ -235,10 +356,6 @@ impl AuditSink {
             return;
         };
 
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
         let seq = guard.next_seq;
         let prev_hash = guard.prev_hash.clone();
         let actor_role = actor.map(|a| a.role.as_str().to_string());
@@ -332,5 +449,52 @@ impl AuditSink {
             error,
             entries: entries[start..].to_vec(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::Role;
+
+    #[test]
+    fn stdout_audit_formatter_redacts_phi_and_hashes_raw_uids() {
+        let details = serde_json::json!({
+            "study_instance_uid": "1.2.840.99.1",
+            "series_instance_uid": "1.2.840.99.1.2",
+            "patient_id": "PAT-PHI-123",
+            "patient_name": "Doe^Secret",
+            "device_serial_number": "SN-4242",
+            "modality": "CT",
+            "sop_count": 20
+        });
+        let actor = AuthContext {
+            role: Role::Annotate,
+            actor_fingerprint: Some("oidc:abcdef012345".to_string()),
+            auth_enabled: true,
+        };
+        let line = format_stdout_audit_json(
+            1_765_600_000_000,
+            "sc_created",
+            "ok",
+            Some(&actor),
+            &details,
+        );
+        for forbidden in ["1.2.840.99.1", "PAT-PHI-123", "Doe^Secret", "SN-4242"] {
+            assert!(
+                !line.contains(forbidden),
+                "stdout audit leaked sensitive token {forbidden:?}: {line}"
+            );
+        }
+        let parsed: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(parsed["audit_tier"], "structured_stdout");
+        assert_eq!(parsed["actor_role"], "annotate");
+        assert_eq!(parsed["details"]["patient_id"], "[REDACTED]");
+        assert_eq!(parsed["details"]["modality"], "CT");
+        assert!(parsed["details"]["study_instance_uid_sha256"]
+            .as_str()
+            .unwrap()
+            .len()
+            == 64);
     }
 }

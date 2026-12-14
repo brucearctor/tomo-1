@@ -205,7 +205,12 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                        --oidc-role-claim <CLAIM>  JWT claim path mapping to read/annotate/admin (default: roles)\n  \
                        --oidc-default-role <ROLE> Fallback RBAC role when token lacks role claim (optional)\n  \
                        --oidc-jwks-ttl-secs <N>   JWKS cache TTL in seconds (default: 300)\n  \
+                       --oidc-tenant-claim <NAME> JWT claim path carrying tenant slug/ID (optional)\n  \
+                       --expected-tenant <SLUG>   Fail closed (403) unless JWT tenant claim matches\n  \
+                       --disable-static-tokens    Refuse startup if any static API_TOKEN* is configured\n  \
                        --audit-log <PATH>         Enable SHA-256 hash-chained NDJSON audit sink\n  \
+                       --audit-stdout-json        Emit zero-PHI structured JSON audit records to stdout\n  \
+                       --otlp-endpoint <URL>      OTLP gRPC exporter endpoint (requires --features otlp)\n  \
                        --webhook-url <URL>        Register signed event webhook endpoint (repeatable)\n  \
                        --webhook-secret <SECRET>  Shared HMAC-SHA256 signing secret for CLI webhooks\n  \
                        --webhook-events <LIST>    Comma-separated webhook events (default: all study/SR/retention)\n  \
@@ -226,11 +231,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+    let _ = ();
 
     let mut host: IpAddr = std::env::var("HOST")
         .ok()
@@ -308,11 +309,25 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(300);
+    let mut oidc_tenant_claim = std::env::var("OIDC_TENANT_CLAIM")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut expected_tenant = std::env::var("EXPECTED_TENANT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut disable_static_tokens = parse_bool_env("DISABLE_STATIC_TOKENS").unwrap_or(false);
     let mut audit_log_path = std::env::var("AUDIT_LOG_PATH")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
+    let mut audit_stdout_json = parse_bool_env("AUDIT_STDOUT_JSON").unwrap_or(false);
+    let mut otlp_endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let mut webhook_urls: Vec<String> = std::env::var("WEBHOOK_URL")
         .ok()
         .map(|raw| {
@@ -613,10 +628,34 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     oidc_jwks_ttl_secs = v.parse()?;
                 }
             }
+            "--oidc-tenant-claim" => {
+                if let Some(v) = args.next() {
+                    let trimmed = v.trim().to_string();
+                    oidc_tenant_claim = (!trimmed.is_empty()).then_some(trimmed);
+                }
+            }
+            "--expected-tenant" => {
+                if let Some(v) = args.next() {
+                    let trimmed = v.trim().to_string();
+                    expected_tenant = (!trimmed.is_empty()).then_some(trimmed);
+                }
+            }
+            "--disable-static-tokens" => {
+                disable_static_tokens = true;
+            }
             "--audit-log" => {
                 if let Some(v) = args.next() {
                     let trimmed = v.trim().to_string();
                     audit_log_path = (!trimmed.is_empty()).then(|| PathBuf::from(trimmed));
+                }
+            }
+            "--audit-stdout-json" => {
+                audit_stdout_json = true;
+            }
+            "--otlp-endpoint" => {
+                if let Some(v) = args.next() {
+                    let trimmed = v.trim().to_string();
+                    otlp_endpoint = (!trimmed.is_empty()).then_some(trimmed);
                 }
             }
             "--webhook-url" => {
@@ -928,6 +967,8 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         policy.apply_to_config(&mut deid)?;
     }
 
+    let _otel_guard = init_tracing(otlp_endpoint.as_deref()).map_err(std::io::Error::other)?;
+
     if !static_dir.exists() {
         let crate_dist = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("web/dist");
         if crate_dist.exists() {
@@ -1071,6 +1112,19 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    let has_static_tokens = api_token.is_some()
+        || !read_tokens.is_empty()
+        || !annotate_tokens.is_empty()
+        || !admin_tokens.is_empty();
+    validate_startup_security_policy(
+        host,
+        disable_static_tokens,
+        has_static_tokens,
+        deid.enabled,
+        deid.uses_default_salt(),
+    )
+    .map_err(std::io::Error::other)?;
+
     let oidc = oidc_issuer.map(|issuer| OidcConfig {
         issuer,
         audience: oidc_audience,
@@ -1078,6 +1132,8 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         role_claim: oidc_role_claim,
         default_role: oidc_default_role,
         jwks_cache_ttl_secs: oidc_jwks_ttl_secs,
+        tenant_claim: oidc_tenant_claim,
+        expected_tenant,
     });
 
     let normalized_webhook_events = if webhook_urls.is_empty() {
@@ -1144,8 +1200,8 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let metrics = Arc::new(AppMetrics::new());
     let jobs = Arc::new(crate::jobs::JobManager::new());
     let audit = match &server_config.audit_log_path {
-        Some(path) => Arc::new(AuditSink::open(path)?),
-        None => Arc::new(AuditSink::noop()),
+        Some(path) => Arc::new(AuditSink::open(path)?.with_stdout_json(audit_stdout_json)),
+        None => Arc::new(AuditSink::noop().with_stdout_json(audit_stdout_json)),
     };
     let webhooks = Arc::new(WebhookDispatcher::new(
         server_config.webhooks.clone(),
@@ -1286,4 +1342,110 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     serve_res
+}
+
+/// Enforces production fail-closed startup security invariants:
+/// 1. Refuses static bearer tokens when `--disable-static-tokens` / `DISABLE_STATIC_TOKENS=true` is set.
+/// 2. Refuses `DEIDENTIFY=true` with the default/empty salt on non-loopback `--host` bindings.
+pub fn validate_startup_security_policy(
+    host: IpAddr,
+    disable_static_tokens: bool,
+    has_static_tokens: bool,
+    deid_enabled: bool,
+    deid_uses_default_salt: bool,
+) -> Result<(), String> {
+    if disable_static_tokens && has_static_tokens {
+        return Err(
+            "static API bearer tokens (API_TOKEN / API_TOKEN_*) are configured while --disable-static-tokens is enabled"
+                .to_string(),
+        );
+    }
+    if deid_enabled && deid_uses_default_salt && !host.is_loopback() {
+        return Err(format!(
+            "DEIDENTIFY=true requires an explicit non-default DEIDENTIFY_SALT / --deidentify-salt when listening on non-loopback host {host}"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "otlp")]
+struct OtelTracingGuard {
+    provider: opentelemetry_sdk::trace::SdkTracerProvider,
+}
+
+#[cfg(feature = "otlp")]
+impl Drop for OtelTracingGuard {
+    fn drop(&mut self) {
+        let _ = self.provider.shutdown();
+    }
+}
+
+#[cfg(feature = "otlp")]
+fn init_tracing(otlp_endpoint: Option<&str>) -> Result<Option<OtelTracingGuard>, String> {
+    use opentelemetry::trace::TracerProvider as _;
+    use opentelemetry_otlp::WithExportConfig as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
+
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    if let Some(ep) = otlp_endpoint.map(str::trim).filter(|s| !s.is_empty()) {
+        opentelemetry::global::set_text_map_propagator(
+            opentelemetry_sdk::propagation::TraceContextPropagator::new(),
+        );
+        let exporter = opentelemetry_otlp::SpanExporter::builder()
+            .with_tonic()
+            .with_endpoint(ep)
+            .build()
+            .map_err(|e| format!("failed initializing OTLP exporter: {e}"))?;
+        let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+            .with_batch_exporter(exporter)
+            .build();
+        let tracer = provider.tracer("dicom-lance");
+        opentelemetry::global::set_tracer_provider(provider.clone());
+        let otel_layer = tracing_opentelemetry::layer().with_tracer(tracer);
+        let _ = tracing_subscriber::registry()
+            .with(filter)
+            .with(tracing_subscriber::fmt::layer())
+            .with(otel_layer)
+            .try_init();
+        return Ok(Some(OtelTracingGuard { provider }));
+    }
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    Ok(None)
+}
+
+#[cfg(not(feature = "otlp"))]
+struct OtelTracingGuard;
+
+#[cfg(not(feature = "otlp"))]
+fn init_tracing(_otlp_endpoint: Option<&str>) -> Result<Option<OtelTracingGuard>, String> {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv6Addr;
+
+    #[test]
+    fn startup_security_policy_rejects_static_tokens_when_disabled() {
+        let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        assert!(validate_startup_security_policy(lo, true, true, false, true).is_err());
+        assert!(validate_startup_security_policy(lo, true, false, false, true).is_ok());
+        assert!(validate_startup_security_policy(lo, false, true, false, true).is_ok());
+    }
+
+    #[test]
+    fn startup_security_policy_rejects_default_deid_salt_on_non_loopback() {
+        let any_v4 = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        let lo_v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let lo_v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+
+        assert!(validate_startup_security_policy(any_v4, false, false, true, true).is_err());
+        assert!(validate_startup_security_policy(any_v4, false, false, true, false).is_ok());
+        assert!(validate_startup_security_policy(lo_v4, false, false, true, true).is_ok());
+        assert!(validate_startup_security_policy(lo_v6, false, false, true, true).is_ok());
+    }
 }

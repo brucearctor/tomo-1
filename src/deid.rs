@@ -365,6 +365,14 @@ impl Default for DeidConfig {
     }
 }
 
+impl DeidConfig {
+    /// Returns `true` when de-identification still uses the built-in default salt or an empty salt.
+    pub fn uses_default_salt(&self) -> bool {
+        let trimmed = self.salt.trim();
+        trimmed.is_empty() || trimmed == DEFAULT_DEID_SALT
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DeidPreviewTagEntry {
     pub tag: String,
