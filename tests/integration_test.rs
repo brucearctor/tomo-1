@@ -10318,7 +10318,7 @@ async fn m01_legacy_v017_series_upgrade_read_and_ingest() {
     std::fs::create_dir_all(&lance_dir).unwrap();
     let series_uri = lance_dir.join("dicom_series.lance").to_string_lossy().to_string();
 
-    // 1. Seed a legacy v0.17 dicom_series.lance dataset omitting the 13 M0.1 columns
+    // 1. Seed a legacy v0.17 dicom_series.lance dataset omitting the 13 v0.18 acquisition columns
     let v017_schema = Arc::new(Schema::new(vec![
         Field::new("study_instance_uid", DataType::Utf8, false),
         Field::new("series_instance_uid", DataType::Utf8, false),
