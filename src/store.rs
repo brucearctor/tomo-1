@@ -19,6 +19,7 @@ use lance::dataset::{
 };
 use lance::index::vector::VectorIndexParams;
 use lance::index::DatasetIndexExt;
+use lance::io::{ObjectStoreParams, StorageOptionsAccessor};
 use lance::Dataset;
 use lance_core::datatypes::BlobKind;
 use lance_core::ROW_ID;
@@ -27,6 +28,10 @@ use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::{FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams};
 use lance_index::IndexType;
 use lance_linalg::distance::MetricType;
+use lance_namespace::error::NamespaceError;
+use lance_namespace::models::{CreateNamespaceRequest, RegisterTableRequest};
+use lance_namespace::LanceNamespace;
+use lance_namespace_impls::DirectoryNamespaceBuilder;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock};
 
@@ -42,7 +47,9 @@ use crate::schema::{
 use crate::seg::{parse_segmentation_from_dicom_json, SegmentationMetadata, SEGMENTATION_STORAGE_UID};
 
 const SERIES_TABLE: &str = "dicom_series.lance";
+const SERIES_TABLE_NAME: &str = "dicom_series";
 const FRAMES_TABLE: &str = "dicom_frames.lance";
+const FRAMES_TABLE_NAME: &str = "dicom_frames";
 const FTS_INDEX_NAME: &str = "searchable_text_fts";
 const SERIES_VEC_INDEX_NAME: &str = "series_embedding_ivf_flat";
 const FRAMES_VEC_INDEX_NAME: &str = "frame_embedding_ivf_flat";
@@ -142,6 +149,8 @@ pub enum StoreError {
     NotFound(String),
     #[error("operation cancelled: {0}")]
     Cancelled(String),
+    #[error("namespace error: {0}")]
+    Namespace(String),
 }
 
 pub type ProgressCallback = Arc<dyn Fn(&str, usize, usize) + Send + Sync>;
@@ -185,6 +194,149 @@ impl StorageRoot {
             Self::Remote(base) => format!("{}/lance/{table}", base.trim_end_matches('/')),
         }
     }
+}
+
+/// Validates a tenant slug (`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`, 1..=63 chars) and returns
+/// its normalized database identifier (`tenant_<slug_with_underscores>`).
+pub fn normalize_tenant_database(tenant_slug: &str) -> Result<String, StoreError> {
+    let trimmed = tenant_slug.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() || bytes.len() > 63 {
+        return Err(StoreError::InvalidInput(format!(
+            "invalid tenant_slug {tenant_slug:?}: length must be 1..=63 characters"
+        )));
+    }
+    let valid_edge = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    let valid_inner = |b: u8| valid_edge(b) || b == b'-';
+    if !valid_edge(bytes[0])
+        || !valid_edge(bytes[bytes.len() - 1])
+        || !bytes.iter().all(|&b| valid_inner(b))
+    {
+        return Err(StoreError::InvalidInput(format!(
+            "invalid tenant_slug {tenant_slug:?}: expected lowercase alphanumeric with optional inner hyphens"
+        )));
+    }
+    Ok(format!("tenant_{}", trimmed.replace('-', "_")))
+}
+
+/// Builds object-store configuration options and resolves the target storage scheme
+/// (`s3` by default when `endpoint` is provided, otherwise `gs` unless `scheme_override` is set).
+pub fn build_storage_options(
+    endpoint: Option<&str>,
+    region: Option<&str>,
+    access_key: Option<&str>,
+    secret_key: Option<&str>,
+    scheme_override: Option<&str>,
+) -> (String, HashMap<String, String>) {
+    let mut storage_options = HashMap::new();
+    if let Some(ep) = endpoint.map(str::trim).filter(|s| !s.is_empty()) {
+        storage_options.insert("aws_endpoint".to_string(), ep.to_string());
+        if ep.starts_with("http://") {
+            storage_options.insert("aws_allow_http".to_string(), "true".to_string());
+        }
+        storage_options.insert(
+            "aws_virtual_hosted_style_request".to_string(),
+            "false".to_string(),
+        );
+    }
+    if let Some(r) = region.map(str::trim).filter(|s| !s.is_empty()) {
+        storage_options.insert("aws_region".to_string(), r.to_string());
+    }
+    if let Some(ak) = access_key.map(str::trim).filter(|s| !s.is_empty()) {
+        storage_options.insert("aws_access_key_id".to_string(), ak.to_string());
+    }
+    if let Some(sk) = secret_key.map(str::trim).filter(|s| !s.is_empty()) {
+        storage_options.insert("aws_secret_access_key".to_string(), sk.to_string());
+    }
+
+    let default_scheme = if storage_options.contains_key("aws_endpoint") {
+        "s3"
+    } else {
+        "gs"
+    };
+    let scheme = scheme_override
+        .map(|s| s.trim().trim_end_matches("://").to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_scheme.to_string());
+
+    (scheme, storage_options)
+}
+
+/// Reads `STORAGE_ENDPOINT`, `STORAGE_REGION`, `STORAGE_ACCESS_KEY_ID`,
+/// `STORAGE_SECRET_ACCESS_KEY`, and `STORAGE_SCHEME` from environment variables.
+pub fn build_storage_options_from_env() -> (String, HashMap<String, String>) {
+    let ep = std::env::var("STORAGE_ENDPOINT").ok();
+    let region = std::env::var("STORAGE_REGION").ok();
+    let ak = std::env::var("STORAGE_ACCESS_KEY_ID").ok();
+    let sk = std::env::var("STORAGE_SECRET_ACCESS_KEY").ok();
+    let scheme = std::env::var("STORAGE_SCHEME").ok();
+    build_storage_options(
+        ep.as_deref(),
+        region.as_deref(),
+        ak.as_deref(),
+        sk.as_deref(),
+        scheme.as_deref(),
+    )
+}
+
+/// Translates logical `storage://...` URIs to `{storage_scheme}://...` (defaulting to `gs` when empty).
+pub fn translate_storage_uri(raw_uri: &str, storage_scheme: &str) -> String {
+    let trimmed = raw_uri.trim().trim_end_matches('/');
+    if let Some(rest) = trimmed.strip_prefix("storage://") {
+        let scheme = storage_scheme
+            .trim()
+            .trim_end_matches("://")
+            .to_ascii_lowercase();
+        let target_scheme = if scheme.is_empty() { "gs" } else { &scheme };
+        format!("{target_scheme}://{rest}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Resolves a Lance warehouse root URI, translating `storage://` and ensuring a single `/lance` suffix.
+pub fn resolve_warehouse_root(warehouse_uri: &str, storage_scheme: &str) -> String {
+    let resolved = translate_storage_uri(warehouse_uri, storage_scheme);
+    if resolved.ends_with("/lance") {
+        resolved
+    } else {
+        format!("{resolved}/lance")
+    }
+}
+
+/// Resolves `(store_root_uri, tenant_db)` under a Lance warehouse root.
+pub fn resolve_warehouse_store_uri(
+    warehouse_uri: &str,
+    storage_scheme: &str,
+    tenant_slug: Option<&str>,
+) -> Result<(String, Option<String>), StoreError> {
+    let root = resolve_warehouse_root(warehouse_uri, storage_scheme);
+    if let Some(slug) = tenant_slug.map(str::trim).filter(|s| !s.is_empty()) {
+        let tenant_db = normalize_tenant_database(slug)?;
+        Ok((format!("{root}/{tenant_db}"), Some(tenant_db)))
+    } else {
+        Ok((root, None))
+    }
+}
+
+fn is_namespace_error(err: &lance::Error, pred: impl FnOnce(&NamespaceError) -> bool) -> bool {
+    matches!(
+        err,
+        lance::Error::Namespace { source, .. }
+            if source.downcast_ref::<NamespaceError>().is_some_and(pred)
+    )
+}
+
+#[derive(Debug)]
+struct NamespaceRegistration {
+    warehouse_root: String,
+    namespace_id: Vec<String>,
+    series_rel_location: String,
+    frames_rel_location: String,
+    ns_created: AtomicBool,
+    series_registered: AtomicBool,
+    frames_registered: AtomicBool,
+    lock: Mutex<()>,
 }
 
 /// Parses a local directory path or Lance object-store URI (`s3://`, `gs://`, `az://`,
@@ -799,6 +951,9 @@ fn is_not_found(err: &lance::Error) -> bool {
 pub struct DicomLanceStore {
     root: StorageRoot,
     embedder: Arc<dyn Embedder>,
+    storage_options: HashMap<String, String>,
+    direct_table_layout: bool,
+    namespace_registration: Option<Arc<NamespaceRegistration>>,
     write_lock: Arc<Mutex<()>>,
     series_cache: Arc<RwLock<Option<Arc<Dataset>>>>,
     frames_cache: Arc<RwLock<Option<Arc<Dataset>>>>,
@@ -819,6 +974,9 @@ impl DicomLanceStore {
         Self {
             root,
             embedder: Arc::new(LocalMultimodalEmbedder),
+            storage_options: HashMap::new(),
+            direct_table_layout: false,
+            namespace_registration: None,
             write_lock: Arc::new(Mutex::new(())),
             series_cache: Arc::new(RwLock::new(None)),
             frames_cache: Arc::new(RwLock::new(None)),
@@ -827,8 +985,68 @@ impl DicomLanceStore {
         }
     }
 
+    pub fn from_warehouse_uri(
+        warehouse_uri: &str,
+        storage_scheme: &str,
+        tenant_slug: Option<&str>,
+        storage_options: HashMap<String, String>,
+        register_namespace: bool,
+    ) -> Result<Self, StoreError> {
+        let warehouse_root = resolve_warehouse_root(warehouse_uri, storage_scheme);
+        let (store_root_uri, tenant_db) =
+            resolve_warehouse_store_uri(warehouse_uri, storage_scheme, tenant_slug)?;
+        let parsed_root = parse_storage_root(&store_root_uri)?;
+        let mut store = Self::from_storage_root(parsed_root)
+            .with_storage_options(storage_options)
+            .with_direct_table_layout(true);
+        if register_namespace {
+            store = store.with_lance_namespace_registration(warehouse_root, tenant_db);
+        }
+        Ok(store)
+    }
+
     pub fn with_embedder(mut self, embedder: Arc<dyn Embedder>) -> Self {
         self.embedder = embedder;
+        self
+    }
+
+    pub fn with_storage_options(mut self, options: HashMap<String, String>) -> Self {
+        self.storage_options = options;
+        self
+    }
+
+    pub fn with_direct_table_layout(mut self, enabled: bool) -> Self {
+        self.direct_table_layout = enabled;
+        self
+    }
+
+    pub fn with_lance_namespace_registration(
+        mut self,
+        warehouse_root: impl Into<String>,
+        tenant_db: Option<String>,
+    ) -> Self {
+        let (namespace_id, series_rel_location, frames_rel_location) = match tenant_db {
+            Some(db) => (
+                vec![db.clone()],
+                format!("{db}/{SERIES_TABLE}"),
+                format!("{db}/{FRAMES_TABLE}"),
+            ),
+            None => (
+                Vec::new(),
+                SERIES_TABLE.to_string(),
+                FRAMES_TABLE.to_string(),
+            ),
+        };
+        self.namespace_registration = Some(Arc::new(NamespaceRegistration {
+            warehouse_root: warehouse_root.into(),
+            namespace_id,
+            series_rel_location,
+            frames_rel_location,
+            ns_created: AtomicBool::new(false),
+            series_registered: AtomicBool::new(false),
+            frames_registered: AtomicBool::new(false),
+            lock: Mutex::new(()),
+        }));
         self
     }
 
@@ -865,15 +1083,37 @@ impl DicomLanceStore {
     }
 
     fn series_uri(&self) -> String {
-        self.root.series_uri()
+        if self.direct_table_layout {
+            match &self.root {
+                StorageRoot::Local(p) => p.join(SERIES_TABLE).to_string_lossy().to_string(),
+                StorageRoot::Remote(base) => {
+                    format!("{}/{SERIES_TABLE}", base.trim_end_matches('/'))
+                }
+            }
+        } else {
+            self.root.series_uri()
+        }
     }
 
     fn frames_uri(&self) -> String {
-        self.root.frames_uri()
+        if self.direct_table_layout {
+            match &self.root {
+                StorageRoot::Local(p) => p.join(FRAMES_TABLE).to_string_lossy().to_string(),
+                StorageRoot::Remote(base) => {
+                    format!("{}/{FRAMES_TABLE}", base.trim_end_matches('/'))
+                }
+            }
+        } else {
+            self.root.frames_uri()
+        }
     }
 
     async fn open_opt(&self, uri: &str) -> Result<Option<Dataset>, StoreError> {
-        match DatasetBuilder::from_uri(uri).load().await {
+        let mut builder = DatasetBuilder::from_uri(uri);
+        if !self.storage_options.is_empty() {
+            builder = builder.with_storage_options(self.storage_options.clone());
+        }
+        match builder.load().await {
             Ok(ds) => Ok(Some(ds)),
             Err(err) if is_not_found(&err) => Ok(None),
             Err(err) => Err(StoreError::Lance(err)),
@@ -952,10 +1192,21 @@ impl DicomLanceStore {
             .map(Some)
     }
 
-    fn v2_2_write_params(mode: WriteMode) -> WriteParams {
+    fn v2_2_write_params(&self, mode: WriteMode) -> WriteParams {
+        let store_params = if self.storage_options.is_empty() {
+            None
+        } else {
+            Some(ObjectStoreParams {
+                storage_options_accessor: Some(Arc::new(
+                    StorageOptionsAccessor::with_static_options(self.storage_options.clone()),
+                )),
+                ..Default::default()
+            })
+        };
         WriteParams {
             mode,
             data_storage_version: Some(LanceFileVersion::V2_2),
+            store_params,
             ..Default::default()
         }
     }
@@ -1072,7 +1323,7 @@ impl DicomLanceStore {
                     let ds = Dataset::write(
                         reader,
                         &uri,
-                        Some(Self::v2_2_write_params(WriteMode::Create)),
+                        Some(self.v2_2_write_params(WriteMode::Create)),
                     )
                     .await?;
                     Ok(ds)
@@ -1092,7 +1343,12 @@ impl DicomLanceStore {
         }
 
         if let Some(local_root) = self.root.local_path() {
-            tokio::fs::create_dir_all(local_root.join("lance")).await?;
+            let dir_to_create = if self.direct_table_layout {
+                local_root.to_path_buf()
+            } else {
+                local_root.join("lance")
+            };
+            tokio::fs::create_dir_all(dir_to_create).await?;
         }
 
         let active_model = self.embedder.name().to_string();
@@ -1293,11 +1549,93 @@ impl DicomLanceStore {
         let mut study_uids: Vec<String> = study_set.into_iter().collect();
         study_uids.sort();
 
+        self.ensure_registered_in_namespace(true, !frame_records.is_empty())
+            .await?;
+
         Ok(IngestReport {
             series_ingested: series_records.len(),
             frames_ingested: frame_records.len(),
             study_uids,
         })
+    }
+
+    async fn ensure_registered_in_namespace(
+        &self,
+        wrote_series: bool,
+        wrote_frames: bool,
+    ) -> Result<(), StoreError> {
+        let Some(ref reg) = self.namespace_registration else {
+            return Ok(());
+        };
+        let need_series = wrote_series && !reg.series_registered.load(Ordering::Relaxed);
+        let need_frames = wrote_frames && !reg.frames_registered.load(Ordering::Relaxed);
+        if !need_series && !need_frames {
+            return Ok(());
+        }
+
+        let _reg_guard = reg.lock.lock().await;
+        let need_series = wrote_series && !reg.series_registered.load(Ordering::Relaxed);
+        let need_frames = wrote_frames && !reg.frames_registered.load(Ordering::Relaxed);
+        if !need_series && !need_frames {
+            return Ok(());
+        }
+
+        let mut ns_builder = DirectoryNamespaceBuilder::new(&reg.warehouse_root)
+            .manifest_enabled(true)
+            .dir_listing_enabled(true);
+        if !self.storage_options.is_empty() {
+            ns_builder = ns_builder.storage_options(self.storage_options.clone());
+        }
+        let ns = ns_builder
+            .build()
+            .await
+            .map_err(|e| StoreError::Namespace(e.to_string()))?;
+
+        if !reg.namespace_id.is_empty() && !reg.ns_created.load(Ordering::Relaxed) {
+            let mut ns_req = CreateNamespaceRequest::new();
+            ns_req.id = Some(reg.namespace_id.clone());
+            ns_req.mode = Some("ExistOk".to_string());
+            if let Err(err) = ns.create_namespace(ns_req).await {
+                if !is_namespace_error(&err, |e| {
+                    matches!(e, NamespaceError::NamespaceAlreadyExists { .. })
+                }) {
+                    return Err(StoreError::Namespace(err.to_string()));
+                }
+            }
+            reg.ns_created.store(true, Ordering::Relaxed);
+        }
+
+        if need_series {
+            let mut table_id = reg.namespace_id.clone();
+            table_id.push(SERIES_TABLE_NAME.to_string());
+            let mut req = RegisterTableRequest::new(reg.series_rel_location.clone());
+            req.id = Some(table_id);
+            if let Err(err) = ns.register_table(req).await {
+                if !is_namespace_error(&err, |e| {
+                    matches!(e, NamespaceError::TableAlreadyExists { .. })
+                }) {
+                    return Err(StoreError::Namespace(err.to_string()));
+                }
+            }
+            reg.series_registered.store(true, Ordering::Relaxed);
+        }
+
+        if need_frames {
+            let mut table_id = reg.namespace_id.clone();
+            table_id.push(FRAMES_TABLE_NAME.to_string());
+            let mut req = RegisterTableRequest::new(reg.frames_rel_location.clone());
+            req.id = Some(table_id);
+            if let Err(err) = ns.register_table(req).await {
+                if !is_namespace_error(&err, |e| {
+                    matches!(e, NamespaceError::TableAlreadyExists { .. })
+                }) {
+                    return Err(StoreError::Namespace(err.to_string()));
+                }
+            }
+            reg.frames_registered.store(true, Ordering::Relaxed);
+        }
+
+        Ok(())
     }
 
     fn build_series_filter(
@@ -5449,5 +5787,145 @@ mod tests {
         let mut seg8 = serde_json::json!({ "00080060": { "vr": "CS", "Value": ["SEG"] } });
         DicomLanceStore::inject_wado_bulkdata_uri(&mut seg8, "1.2", "1.2.3", "1.2.3.5", 64, 8);
         assert_eq!(seg8["7FE00010"]["vr"], "OB");
+    }
+
+    #[test]
+    fn storage_options_and_warehouse_uri_resolution_match_cloud_and_minio_envs() {
+        let (scheme, opts) = build_storage_options(
+            Some("http://minio.local:9000"),
+            Some("us-east-1"),
+            Some("ak"),
+            Some("sk"),
+            None,
+        );
+        assert_eq!(scheme, "s3");
+        assert_eq!(opts.get("aws_endpoint").map(String::as_str), Some("http://minio.local:9000"));
+        assert_eq!(opts.get("aws_allow_http").map(String::as_str), Some("true"));
+        assert_eq!(
+            opts.get("aws_virtual_hosted_style_request").map(String::as_str),
+            Some("false")
+        );
+        assert_eq!(opts.get("aws_region").map(String::as_str), Some("us-east-1"));
+        assert_eq!(opts.get("aws_access_key_id").map(String::as_str), Some("ak"));
+        assert_eq!(opts.get("aws_secret_access_key").map(String::as_str), Some("sk"));
+
+        let (https_scheme, https_opts) = build_storage_options(
+            Some("https://s3.example.org"),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(https_scheme, "s3");
+        assert!(!https_opts.contains_key("aws_allow_http"));
+
+        let (gcs_scheme, gcs_opts) = build_storage_options(None, None, None, None, None);
+        assert_eq!(gcs_scheme, "gs");
+        assert!(gcs_opts.is_empty());
+
+        let (az_scheme, _) = build_storage_options(None, None, None, None, Some("az"));
+        assert_eq!(az_scheme, "az");
+
+        assert_eq!(
+            translate_storage_uri("storage://lakehouse-dev/wh/", "s3"),
+            "s3://lakehouse-dev/wh"
+        );
+        assert_eq!(
+            translate_storage_uri("storage://lakehouse-dev/wh/", ""),
+            "gs://lakehouse-dev/wh"
+        );
+        assert_eq!(
+            resolve_warehouse_root("storage://lakehouse-dev/wh/lance/", "gs"),
+            "gs://lakehouse-dev/wh/lance"
+        );
+        assert_eq!(
+            resolve_warehouse_store_uri("storage://lakehouse-dev/wh", "s3", Some("east-clinic-01"))
+                .unwrap(),
+            (
+                "s3://lakehouse-dev/wh/lance/tenant_east_clinic_01".to_string(),
+                Some("tenant_east_clinic_01".to_string())
+            )
+        );
+    }
+
+    #[test]
+    fn tenant_slug_validation_enforces_strict_lowercase_alnum_hyphens() {
+        assert_eq!(normalize_tenant_database("a").unwrap(), "tenant_a");
+        assert_eq!(normalize_tenant_database("demo").unwrap(), "tenant_demo");
+        assert_eq!(
+            normalize_tenant_database("east-clinic-01").unwrap(),
+            "tenant_east_clinic_01"
+        );
+
+        for bad in ["", "-bad", "bad-", "Upper", "bad_under", "../escape"] {
+            assert!(
+                normalize_tenant_database(bad).is_err(),
+                "expected rejection for slug {bad:?}"
+            );
+        }
+        let too_long = "a".repeat(64);
+        assert!(normalize_tenant_database(&too_long).is_err());
+    }
+
+    #[tokio::test]
+    async fn opt_in_directory_namespace_registration_is_idempotent_and_disabled_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let wh_default = dir.path().join("wh_default");
+        let wh_reg = dir.path().join("wh_reg");
+
+        let make_batch = || {
+            let mut rec = SeriesRecord::default();
+            rec.study_instance_uid = "1.2.3.400".to_string();
+            rec.series_instance_uid = "1.2.3.400.1".to_string();
+            rec.modality = "CT".to_string();
+            vec![IngestedSeries {
+                series: rec,
+                frames: Vec::new(),
+            }]
+        };
+
+        let store_default = DicomLanceStore::from_warehouse_uri(
+            &wh_default.to_string_lossy(),
+            "gs",
+            Some("clinic-a"),
+            HashMap::new(),
+            false,
+        )
+        .unwrap();
+        store_default.ingest(&make_batch()).await.unwrap();
+        assert!(wh_default.join("lance/tenant_clinic_a/dicom_series.lance").exists());
+        assert!(!wh_default.join("lance/__manifest").exists());
+
+        let store_reg = DicomLanceStore::from_warehouse_uri(
+            &wh_reg.to_string_lossy(),
+            "gs",
+            Some("clinic-a"),
+            HashMap::new(),
+            true,
+        )
+        .unwrap();
+        store_reg.ingest(&make_batch()).await.unwrap();
+        assert!(wh_reg.join("lance/__manifest").exists());
+
+        // Second ingest remains idempotent when namespace & table already exist.
+        let store_reg2 = DicomLanceStore::from_warehouse_uri(
+            &wh_reg.to_string_lossy(),
+            "gs",
+            Some("clinic-a"),
+            HashMap::new(),
+            true,
+        )
+        .unwrap();
+        store_reg2.ingest(&make_batch()).await.unwrap();
+
+        let ns = DirectoryNamespaceBuilder::new(wh_reg.join("lance").to_string_lossy().to_string())
+            .manifest_enabled(true)
+            .build()
+            .await
+            .unwrap();
+        let mut list_req = lance_namespace::models::ListTablesRequest::new();
+        list_req.id = Some(vec!["tenant_clinic_a".to_string()]);
+        let tables = ns.list_tables(list_req).await.unwrap();
+        assert!(tables.tables.contains(&"dicom_series".to_string()));
     }
 }

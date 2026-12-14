@@ -25,10 +25,11 @@ path = "src/bin/dicom-lance-bench.rs"
 
 [features]
 default = []
-cloud-s3 = ["lance/aws"]
-cloud-gcs = ["lance/gcp"]
-cloud-azure = ["lance/azure"]
+cloud-s3 = ["lance/aws", "lance-namespace-impls/dir-aws"]
+cloud-gcs = ["lance/gcp", "lance-namespace-impls/dir-gcp"]
+cloud-azure = ["lance/azure", "lance-namespace-impls/dir-azure"]
 cloud = ["cloud-s3", "cloud-gcs"]
+cloud-all = ["cloud-s3", "cloud-gcs", "cloud-azure"]
 codec-jpegls = ["dicom-pixeldata/charls"]
 onnx = ["dep:ort", "dep:tokenizers"]
 
@@ -38,6 +39,8 @@ lance-core = "14.0.3"
 lance-file = "14.0.3"
 lance-index = "14.0.3"
 lance-linalg = "14.0.3"
+lance-namespace = "14.0.3"
+lance-namespace-impls = { version = "14.0.3", default-features = false }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
 arrow-array = "58.0.0"
 arrow-buffer = "58.0.0"

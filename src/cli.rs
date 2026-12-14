@@ -22,7 +22,9 @@ use crate::metrics::AppMetrics;
 use crate::onnx_embed::{parse_image_norm_preset, OnnxEmbedder, OnnxEmbedderConfig};
 use crate::spool::{IngestMode, SpoolConfig, StudySpooler};
 use crate::sql::{execute_lance_sql, format_batches, QueryFormat, QueryOptions};
-use crate::store::DicomLanceStore;
+use crate::store::{
+    build_storage_options_from_env, translate_storage_uri, DicomLanceStore,
+};
 use crate::stow_client::parse_stow_destination_uri;
 use crate::webhooks::{
     validate_webhook_events, validate_webhook_url, WebhookDispatcher, WebhookTargetConfig,
@@ -176,6 +178,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                        --port <PORT>              HTTP/DICOMweb port (default: 8090)\n  \
                        --dataset-uri <URI>        Local path or s3:// / gs:// / az:// Lance URI (default: ./data)\n  \
                        --data-dir <PATH>          Alias for --dataset-uri\n  \
+                       --warehouse-uri <URI>      Lance warehouse root URI (supports storage:// translation)\n  \
+                       --tenant-slug <SLUG>       Tenant slug for per-tenant warehouse layout (tenant_<slug>)\n  \
+                       --register-lance-namespace Opt-in DirectoryNamespace __manifest table registration\n  \
                        --seed-on-start            Seed built-in CT/SR/SEG + MR phantoms on boot\n  \
                        --dimse-port <PORT>        Enable DIMSE SCP TCP listener (e.g. 11112)\n  \
                        --dimse-ae-title <AE>      Local DIMSE AE Title (default: DICOMLANCE)\n  \
@@ -244,6 +249,16 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .filter(|v| !v.trim().is_empty())
         })
         .unwrap_or_else(|| "./data".to_string());
+    let mut warehouse_uri = std::env::var("LANCE_WAREHOUSE_URI")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut tenant_slug = std::env::var("TENANT_SLUG")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut register_lance_namespace =
+        parse_bool_env("REGISTER_LANCE_NAMESPACE").unwrap_or(false);
     let mut static_dir = std::env::var("STATIC_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("./web/dist"));
@@ -627,6 +642,25 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         .collect();
                 }
             }
+            "--warehouse-uri" => {
+                if let Some(v) = args.next() {
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() {
+                        warehouse_uri = Some(trimmed.to_string());
+                    }
+                }
+            }
+            "--tenant-slug" => {
+                if let Some(v) = args.next() {
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() {
+                        tenant_slug = Some(trimmed.to_string());
+                    }
+                }
+            }
+            "--register-lance-namespace" => {
+                register_lance_namespace = true;
+            }
             "--ups-auto-enqueue" => {
                 ups_auto_enqueue = true;
             }
@@ -901,7 +935,25 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let mut store = DicomLanceStore::from_uri(&dataset_uri)?;
+    let (storage_scheme, storage_options) = build_storage_options_from_env();
+    let mut store = if let Some(ref wh_uri) = warehouse_uri {
+        DicomLanceStore::from_warehouse_uri(
+            wh_uri,
+            &storage_scheme,
+            tenant_slug.as_deref(),
+            storage_options,
+            register_lance_namespace,
+        )?
+    } else {
+        let resolved_dataset_uri = translate_storage_uri(&dataset_uri, &storage_scheme);
+        let mut st = DicomLanceStore::from_uri(&resolved_dataset_uri)?
+            .with_storage_options(storage_options);
+        if register_lance_namespace {
+            let root = format!("{}/lance", st.root_uri().trim_end_matches('/'));
+            st = st.with_lance_namespace_registration(root, None);
+        }
+        st
+    };
     if let Some(vision_path) = onnx_vision_model {
         #[cfg(feature = "onnx")]
         {

@@ -2400,6 +2400,8 @@ dependencies = [
  "lance-file",
  "lance-index",
  "lance-linalg",
+ "lance-namespace",
+ "lance-namespace-impls",
  "ort",
  "parquet",
  "png 0.17.16",
@@ -4565,6 +4567,37 @@ dependencies = [
  "serde",
  "serde_json",
  "snafu",
+]
+
+[[package]]
+name = "lance-namespace-impls"
+version = "14.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "db5d09852b842b968d3aea6e81485cb8dd44b1956257ef0e19a846b3d74e70c8"
+dependencies = [
+ "arrow",
+ "arrow-ipc",
+ "arrow-schema",
+ "async-trait",
+ "bytes",
+ "datafusion-common",
+ "datafusion-physical-plan",
+ "futures",
+ "lance",
+ "lance-core",
+ "lance-index",
+ "lance-io",
+ "lance-linalg",
+ "lance-namespace",
+ "lance-table",
+ "log",
+ "object_store 0.14.2",
+ "rand 0.9.5",
+ "roaring",
+ "serde_json",
+ "tokio",
+ "url",
+ "uuid",
 ]
 
 [[package]]
@@ -7535,6 +7568,7 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
+ "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
