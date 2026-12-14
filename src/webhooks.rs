@@ -18,6 +18,7 @@ pub const MAX_WEBHOOK_RETRIES: u32 = 5;
 
 pub const SUPPORTED_WEBHOOK_EVENTS: &[&str] = &[
     "study.ingested",
+    "study.assembled",
     "sr.created",
     "seg.imported",
     "study.deleted",

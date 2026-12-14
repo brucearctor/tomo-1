@@ -1,5 +1,6 @@
+use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::api::{
@@ -19,6 +20,7 @@ use crate::embedding::HttpEmbedder;
 use crate::metrics::AppMetrics;
 #[cfg(feature = "onnx")]
 use crate::onnx_embed::{parse_image_norm_preset, OnnxEmbedder, OnnxEmbedderConfig};
+use crate::spool::{IngestMode, SpoolConfig, StudySpooler};
 use crate::sql::{execute_lance_sql, format_batches, QueryFormat, QueryOptions};
 use crate::store::DicomLanceStore;
 use crate::webhooks::{
@@ -176,6 +178,12 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                        --seed-on-start            Seed built-in CT/SR/SEG + MR phantoms on boot\n  \
                        --dimse-port <PORT>        Enable DIMSE SCP TCP listener (e.g. 11112)\n  \
                        --dimse-ae-title <AE>      Local DIMSE AE Title (default: DICOMLANCE)\n  \
+                       --dimse-allowed-calling-ae <AE[,AE]> Allowlisted Calling AE Titles (repeatable)\n  \
+                       --ingest-mode <MODE>       DIMSE ingest mode: lance, header_only, staging, or both\n  \
+                       --spool-dir <PATH>         WAL study spool & staging directory\n  \
+                       --spool-grace-ms <N>       Post-release study debounce settle ms (default: 500)\n  \
+                       --spool-idle-ms <N>        In-study idle debounce ms (default: 5000)\n  \
+                       --spool-max-wait-ms <N>    Max study assembly wait cap ms (default: 60000)\n  \
                        --dimse-move-dest <AE=H:P> Register C-MOVE / HTTP PACS destination (host:port or tls://host:port[?sni=host])\n  \
                        --dimse-tls-cert <PATH>    PEM certificate chain for DIMSE TLS SCP\n  \
                        --dimse-tls-key <PATH>     PEM private key for DIMSE TLS SCP\n  \
@@ -364,6 +372,38 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "DICOMLANCE".to_string());
     let mut dimse_strict_ae = parse_bool_env("DIMSE_STRICT_AE").unwrap_or(false);
+    let mut dimse_allowed_calling_raw: Vec<String> = std::env::var("DIMSE_ALLOWED_CALLING_AES")
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut ingest_mode = match std::env::var("INGEST_MODE") {
+        Ok(raw) if !raw.trim().is_empty() => {
+            IngestMode::parse(&raw).map_err(std::io::Error::other)?
+        }
+        _ => IngestMode::Lance,
+    };
+    let mut spool_dir = std::env::var("SPOOL_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let mut spool_grace_ms: u64 = std::env::var("SPOOL_GRACE_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(500);
+    let mut spool_idle_ms: u64 = std::env::var("SPOOL_IDLE_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5_000);
+    let mut spool_max_wait_ms: u64 = std::env::var("SPOOL_MAX_WAIT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(60_000);
     let mut dimse_move_dests = match std::env::var("DIMSE_MOVE_DESTINATIONS") {
         Ok(raw) => parse_move_destinations(&raw)?,
         Err(_) => std::collections::BTreeMap::new(),
@@ -660,6 +700,44 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--dimse-strict-ae" => {
                 dimse_strict_ae = true;
+            }
+            "--dimse-allowed-calling-ae" => {
+                if let Some(v) = args.next() {
+                    for part in v.split(',') {
+                        let trimmed = part.trim();
+                        if !trimmed.is_empty() {
+                            dimse_allowed_calling_raw.push(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+            "--ingest-mode" => {
+                if let Some(v) = args.next() {
+                    ingest_mode = IngestMode::parse(&v).map_err(std::io::Error::other)?;
+                }
+            }
+            "--spool-dir" => {
+                if let Some(v) = args.next() {
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() {
+                        spool_dir = Some(PathBuf::from(trimmed));
+                    }
+                }
+            }
+            "--spool-grace-ms" => {
+                if let Some(v) = args.next() {
+                    spool_grace_ms = v.parse()?;
+                }
+            }
+            "--spool-idle-ms" => {
+                if let Some(v) = args.next() {
+                    spool_idle_ms = v.parse()?;
+                }
+            }
+            "--spool-max-wait-ms" => {
+                if let Some(v) = args.next() {
+                    spool_max_wait_ms = v.parse()?;
+                }
             }
             "--dimse-move-dest" => {
                 if let Some(v) = args.next() {
@@ -1020,6 +1098,43 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let _ = sig_tx.send(true);
     });
 
+    let allowed_calling_aes: Option<BTreeSet<String>> = if dimse_allowed_calling_raw.is_empty() {
+        None
+    } else {
+        let mut set = BTreeSet::new();
+        for raw in &dimse_allowed_calling_raw {
+            set.insert(validate_ae_title(raw)?);
+        }
+        Some(set)
+    };
+
+    let active_spooler: Option<Arc<StudySpooler>> =
+        if dimse_port.is_some() && (spool_dir.is_some() || ingest_mode != IngestMode::Lance) {
+            let resolved_spool_dir = spool_dir.clone().unwrap_or_else(|| {
+                if dataset_uri.contains("://") {
+                    PathBuf::from("./tomo-spool")
+                } else {
+                    Path::new(&dataset_uri).join("spool")
+                }
+            });
+            Some(StudySpooler::open(
+                SpoolConfig {
+                    spool_dir: resolved_spool_dir,
+                    ingest_mode,
+                    grace_ms: spool_grace_ms,
+                    idle_debounce_ms: spool_idle_ms,
+                    max_study_wait_ms: spool_max_wait_ms,
+                    scan_interval_ms: 100,
+                    deid: deid.enabled.then(|| deid.clone()),
+                },
+                ingest_mode.writes_lance().then(|| Arc::clone(&store_arc)),
+                Some(Arc::clone(&webhooks)),
+                Some(Arc::clone(&metrics)),
+            )?)
+        } else {
+            None
+        };
+
     let dimse_handle = if let (Some(d_port), Some(ae)) = (dimse_port, validated_ae) {
         let d_addr = SocketAddr::new(dimse_host.unwrap_or(host), d_port);
         let d_listener = tokio::net::TcpListener::bind(d_addr).await?;
@@ -1029,11 +1144,14 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let d_cfg = DimseConfig {
             ae_title: ae.clone(),
             strict_ae_title: dimse_strict_ae,
+            allowed_calling_aes: allowed_calling_aes.clone(),
             deid,
             move_destinations: dimse_move_dests.clone(),
             tls: dimse_tls.clone(),
             outbound_tls: dimse_outbound_tls.clone(),
             webhooks: Some(Arc::clone(&webhooks)),
+            ingest_mode,
+            spooler: active_spooler.clone(),
             ..DimseConfig::default()
         };
         let d_audit = Arc::clone(&audit);
@@ -1041,6 +1159,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             addr = %d_addr,
             ae_title = %ae,
             strict_ae = dimse_strict_ae,
+            allowed_calling_aes = allowed_calling_aes.as_ref().map_or(0, BTreeSet::len),
+            ingest_mode = %ingest_mode,
+            spool_enabled = d_cfg.spooler.is_some(),
             tls_enabled = d_cfg.tls.is_some(),
             mtls_enabled = d_cfg.tls.as_ref().is_some_and(|t| t.client_ca_path.is_some()),
             move_destinations = d_cfg.move_destinations.len(),
@@ -1077,6 +1198,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let _ = shutdown_tx.send(true);
     if let Some(handle) = dimse_handle {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(12), handle).await;
+    }
+    if let Some(spooler) = active_spooler {
+        if let Err(err) = spooler.shutdown().await {
+            tracing::warn!(%err, "failed to flush spooler during shutdown");
+        }
     }
     serve_res
 }

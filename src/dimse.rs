@@ -1,14 +1,15 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Cursor;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
 use dicom_dictionary_std::tags;
-use dicom_object::{from_reader, FileMetaTableBuilder, InMemDicomObject};
+use dicom_object::{from_reader, FileMetaTableBuilder, InMemDicomObject, OpenFileOptions};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -27,6 +28,10 @@ use crate::part10::{
     encode_reconstructed_dimse_dataset, encode_reconstructed_part10, Part10TransferSyntax,
 };
 use crate::qido::{filter_instances, filter_series, filter_studies, IncludeFields, QidoQuery};
+use crate::spool::{
+    is_non_pixel_result_sop_class, serialize_header_only_obj, IngestMode, SopEnvelope,
+    SpoolPayload, StudySpooler,
+};
 use crate::store::{DicomLanceStore, ResolvedInstanceHandle};
 
 pub const APPLICATION_CONTEXT_UID: &str = "1.2.840.10008.3.1.1.1";
@@ -119,6 +124,7 @@ pub struct DimseOutboundTlsConfig {
 pub struct DimseConfig {
     pub ae_title: String,
     pub strict_ae_title: bool,
+    pub allowed_calling_aes: Option<BTreeSet<String>>,
     pub max_pdu_length: u32,
     pub max_dataset_bytes: usize,
     pub max_concurrent_associations: usize,
@@ -128,6 +134,8 @@ pub struct DimseConfig {
     pub tls: Option<DimseTlsConfig>,
     pub outbound_tls: Option<DimseOutboundTlsConfig>,
     pub webhooks: Option<Arc<crate::webhooks::WebhookDispatcher>>,
+    pub ingest_mode: IngestMode,
+    pub spooler: Option<Arc<StudySpooler>>,
 }
 
 impl Default for DimseConfig {
@@ -135,6 +143,7 @@ impl Default for DimseConfig {
         Self {
             ae_title: "DICOMLANCE".to_string(),
             strict_ae_title: false,
+            allowed_calling_aes: None,
             max_pdu_length: 65_536,
             max_dataset_bytes: 256 * 1024 * 1024,
             max_concurrent_associations: 16,
@@ -144,9 +153,13 @@ impl Default for DimseConfig {
             tls: None,
             outbound_tls: None,
             webhooks: None,
+            ingest_mode: IngestMode::Lance,
+            spooler: None,
         }
     }
 }
+
+static NEXT_ASSOC_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Parsed DIMSE outbound routing target from `DIMSE_MOVE_DESTINATIONS` (`host:port` or `tls://host:port[?sni=host]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1114,12 +1127,11 @@ fn push_meta_ob(out: &mut Vec<u8>, elem: u16, val: &[u8]) {
     out.extend_from_slice(val);
 }
 
-/// Wraps a raw DIMSE dataset payload in a valid DICOM PS3.10 header (`128` zero preamble + `DICM` + Group `0002`).
-pub fn build_part10_from_dimse_dataset(
+/// Builds the 128-byte preamble + `DICM` + Group `0002` file meta header prefix for a Part 10 object.
+pub fn build_part10_prefix(
     sop_class_uid: &str,
     sop_instance_uid: &str,
     transfer_syntax_uid: &str,
-    dataset_bytes: &[u8],
 ) -> Vec<u8> {
     let mut meta_body = Vec::with_capacity(192);
     push_meta_ob(&mut meta_body, 0x0001, &[0x00, 0x01]);
@@ -1144,7 +1156,7 @@ pub fn build_part10_from_dimse_dataset(
         &pad_even_sh(IMPL_VERSION_NAME),
     );
 
-    let mut out = Vec::with_capacity(132 + 12 + meta_body.len() + dataset_bytes.len());
+    let mut out = Vec::with_capacity(132 + 12 + meta_body.len());
     out.resize(128, 0);
     out.extend_from_slice(b"DICM");
     push_meta_short(
@@ -1154,6 +1166,18 @@ pub fn build_part10_from_dimse_dataset(
         &(meta_body.len() as u32).to_le_bytes(),
     );
     out.extend_from_slice(&meta_body);
+    out
+}
+
+/// Wraps a raw DIMSE dataset payload in a valid DICOM PS3.10 header (`128` zero preamble + `DICM` + Group `0002`).
+pub fn build_part10_from_dimse_dataset(
+    sop_class_uid: &str,
+    sop_instance_uid: &str,
+    transfer_syntax_uid: &str,
+    dataset_bytes: &[u8],
+) -> Vec<u8> {
+    let mut out = build_part10_prefix(sop_class_uid, sop_instance_uid, transfer_syntax_uid);
+    out.reserve(dataset_bytes.len());
     out.extend_from_slice(dataset_bytes);
     out
 }
@@ -1261,6 +1285,313 @@ pub fn extract_dimse_dataset_from_part10(
     let ts_uid = ts_uid.unwrap_or_else(|| "1.2.840.10008.1.2.1".to_string());
 
     Ok((sop_class, sop_inst, ts_uid, part10_bytes[pos..].to_vec()))
+}
+
+struct TokioChanReader {
+    rx: tokio::sync::mpsc::Receiver<Bytes>,
+    current: Bytes,
+    offset: usize,
+}
+
+impl TokioChanReader {
+    fn new(rx: tokio::sync::mpsc::Receiver<Bytes>) -> Self {
+        Self {
+            rx,
+            current: Bytes::new(),
+            offset: 0,
+        }
+    }
+}
+
+impl std::io::Read for TokioChanReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        while self.offset >= self.current.len() {
+            match self.rx.blocking_recv() {
+                Some(chunk) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    self.current = chunk;
+                    self.offset = 0;
+                }
+                None => return Ok(0),
+            }
+        }
+        let avail = self.current.len() - self.offset;
+        let to_copy = avail.min(buf.len());
+        buf[..to_copy].copy_from_slice(&self.current[self.offset..self.offset + to_copy]);
+        self.offset += to_copy;
+        Ok(to_copy)
+    }
+}
+
+struct TempPartCleanup {
+    path: Option<PathBuf>,
+}
+
+impl TempPartCleanup {
+    fn disarm(&mut self) -> Option<PathBuf> {
+        self.path.take()
+    }
+}
+
+impl Drop for TempPartCleanup {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+enum DatasetSink {
+    Unset,
+    Buffer(Vec<u8>),
+    File {
+        writer: tokio::io::BufWriter<tokio::fs::File>,
+        cleanup: TempPartCleanup,
+        bytes_written: usize,
+    },
+    HeaderOnlyPipe {
+        tx: Option<tokio::sync::mpsc::Sender<Bytes>>,
+        task: Option<tokio::task::JoinHandle<Result<Bytes, String>>>,
+        drained: bool,
+        bytes_seen: usize,
+    },
+}
+
+struct PendingStreamingMessage {
+    command_bytes: Vec<u8>,
+    command_done: bool,
+    parsed_command: Option<DimseCommand>,
+    sink: DatasetSink,
+    dataset_done: bool,
+}
+
+enum StreamedDataset {
+    None,
+    Buffer(Vec<u8>),
+    HeaderOnlyPart10(Bytes),
+    StagedFile(PathBuf),
+}
+
+async fn read_dimse_message_streaming<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    config: &DimseConfig,
+    pc_contexts: &HashMap<u8, (String, String)>,
+    assoc_id: u64,
+) -> Result<Option<(u8, DimseCommand, StreamedDataset)>, DimseError> {
+    let mut pending_by_pc: HashMap<u8, PendingStreamingMessage> = HashMap::new();
+    let max_pdu_read = (config.max_pdu_length as usize).max(65_536) + 128;
+
+    loop {
+        let pdu = tokio::time::timeout(config.io_timeout, read_pdu(stream, max_pdu_read))
+            .await
+            .map_err(|_| DimseError::Timeout)??;
+
+        match pdu.pdu_type {
+            PDU_RELEASE_RQ => {
+                write_pdu(stream, PDU_RELEASE_RP, &[0u8; 4]).await?;
+                return Ok(None);
+            }
+            PDU_ABORT => {
+                return Err(DimseError::Aborted);
+            }
+            PDU_P_DATA_TF => {
+                let pdvs = decode_p_data_pdvs(&pdu.payload)?;
+                for pdv in pdvs {
+                    let entry = pending_by_pc.entry(pdv.pc_id).or_insert_with(|| {
+                        PendingStreamingMessage {
+                            command_bytes: Vec::new(),
+                            command_done: false,
+                            parsed_command: None,
+                            sink: DatasetSink::Unset,
+                            dataset_done: false,
+                        }
+                    });
+
+                    if pdv.is_command {
+                        entry.command_bytes.extend_from_slice(&pdv.data);
+                        if pdv.is_last {
+                            entry.command_done = true;
+                            let cmd = parse_dimse_command(&entry.command_bytes)?;
+                            if cmd.data_set_type == DIMSE_NO_DATASET {
+                                pending_by_pc.remove(&pdv.pc_id);
+                                return Ok(Some((pdv.pc_id, cmd, StreamedDataset::None)));
+                            }
+                            entry.parsed_command = Some(cmd);
+                        }
+                        continue;
+                    }
+
+                    // Initialize dataset sink on first dataset PDV once command is known.
+                    if matches!(entry.sink, DatasetSink::Unset) {
+                        if let Some(ref cmd) = entry.parsed_command {
+                            let sop_class = &cmd.affected_sop_class_uid;
+                            let sop_inst =
+                                cmd.affected_sop_instance_uid.as_deref().unwrap_or("");
+                            let ts_uid = pc_contexts
+                                .get(&pdv.pc_id)
+                                .map(|(_, ts)| ts.as_str())
+                                .unwrap_or("1.2.840.10008.1.2.1");
+
+                            if cmd.command_field == CMD_C_STORE_RQ
+                                && config.ingest_mode.strips_pixel_data_for_images()
+                                && !is_non_pixel_result_sop_class(sop_class)
+                            {
+                                let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(16);
+                                let prefix =
+                                    build_part10_prefix(sop_class, sop_inst, ts_uid);
+                                let _ = tx.send(Bytes::from(prefix)).await;
+                                let sc = sop_class.clone();
+                                let si = sop_inst.to_string();
+                                let task = tokio::task::spawn_blocking(move || {
+                                    let reader = TokioChanReader::new(rx);
+                                    let obj = OpenFileOptions::new()
+                                        .read_until(tags::PIXEL_DATA)
+                                        .from_reader(reader)
+                                        .map_err(|e| e.to_string())?;
+                                    serialize_header_only_obj(obj, &sc, &si)
+                                        .map_err(|e| e.to_string())
+                                });
+                                entry.sink = DatasetSink::HeaderOnlyPipe {
+                                    tx: Some(tx),
+                                    task: Some(task),
+                                    drained: false,
+                                    bytes_seen: 0,
+                                };
+                            } else if cmd.command_field == CMD_C_STORE_RQ
+                                && config.ingest_mode.stages_part10()
+                            {
+                                if let Some(spooler) = &config.spooler {
+                                    let part_path = spooler.next_incoming_part_path(assoc_id);
+                                    if let Some(parent) = part_path.parent() {
+                                        tokio::fs::create_dir_all(parent).await?;
+                                    }
+                                    let file = tokio::fs::File::create(&part_path).await?;
+                                    let mut writer = tokio::io::BufWriter::new(file);
+                                    let prefix =
+                                        build_part10_prefix(sop_class, sop_inst, ts_uid);
+                                    writer.write_all(&prefix).await?;
+                                    entry.sink = DatasetSink::File {
+                                        writer,
+                                        cleanup: TempPartCleanup {
+                                            path: Some(part_path),
+                                        },
+                                        bytes_written: 0,
+                                    };
+                                } else {
+                                    entry.sink = DatasetSink::Buffer(Vec::new());
+                                }
+                            } else {
+                                entry.sink = DatasetSink::Buffer(Vec::new());
+                            }
+                        } else {
+                            entry.sink = DatasetSink::Buffer(Vec::new());
+                        }
+                    }
+
+                    match &mut entry.sink {
+                        DatasetSink::Unset => {}
+                        DatasetSink::Buffer(buf) => {
+                            if buf.len() + pdv.data.len() > config.max_dataset_bytes {
+                                return Err(DimseError::DatasetTooLarge(
+                                    buf.len() + pdv.data.len(),
+                                ));
+                            }
+                            buf.extend_from_slice(&pdv.data);
+                        }
+                        DatasetSink::File {
+                            writer,
+                            bytes_written,
+                            ..
+                        } => {
+                            if *bytes_written + pdv.data.len() > config.max_dataset_bytes {
+                                return Err(DimseError::DatasetTooLarge(
+                                    *bytes_written + pdv.data.len(),
+                                ));
+                            }
+                            writer.write_all(&pdv.data).await?;
+                            *bytes_written += pdv.data.len();
+                        }
+                        DatasetSink::HeaderOnlyPipe {
+                            tx,
+                            drained,
+                            bytes_seen,
+                            ..
+                        } => {
+                            if *bytes_seen + pdv.data.len() > config.max_dataset_bytes {
+                                return Err(DimseError::DatasetTooLarge(
+                                    *bytes_seen + pdv.data.len(),
+                                ));
+                            }
+                            *bytes_seen += pdv.data.len();
+                            if !*drained {
+                                if let Some(sender) = tx.as_ref() {
+                                    if sender.send(Bytes::copy_from_slice(&pdv.data)).await.is_err()
+                                    {
+                                        // Blocking parser hit PixelData and dropped receiver; drain rest at wire speed.
+                                        *drained = true;
+                                        *tx = None;
+                                    }
+                                } else {
+                                    *drained = true;
+                                }
+                            }
+                        }
+                    }
+
+                    if pdv.is_last {
+                        entry.dataset_done = true;
+                    }
+
+                    if entry.command_done && entry.dataset_done {
+                        let mut done = pending_by_pc.remove(&pdv.pc_id).expect("entry present");
+                        let cmd = match done.parsed_command.take() {
+                            Some(c) => c,
+                            None => parse_dimse_command(&done.command_bytes)?,
+                        };
+                        let dataset = match done.sink {
+                            DatasetSink::Unset => StreamedDataset::None,
+                            DatasetSink::Buffer(buf) => StreamedDataset::Buffer(buf),
+                            DatasetSink::File {
+                                mut writer,
+                                mut cleanup,
+                                ..
+                            } => {
+                                writer.flush().await?;
+                                let file = writer.into_inner();
+                                file.sync_data().await?;
+                                let path = cleanup.disarm().expect("temp file path present");
+                                StreamedDataset::StagedFile(path)
+                            }
+                            DatasetSink::HeaderOnlyPipe {
+                                mut tx,
+                                mut task,
+                                ..
+                            } => {
+                                tx.take();
+                                let handle = task.take().expect("header pipe task present");
+                                let res = handle
+                                    .await
+                                    .map_err(|e| DimseError::Protocol(e.to_string()))?;
+                                let bytes = res.map_err(DimseError::Protocol)?;
+                                StreamedDataset::HeaderOnlyPart10(bytes)
+                            }
+                        };
+                        return Ok(Some((pdv.pc_id, cmd, dataset)));
+                    }
+                }
+            }
+            other => {
+                return Err(DimseError::Protocol(format!(
+                    "unexpected PDU type 0x{other:02X} on active association"
+                )));
+            }
+        }
+    }
 }
 
 struct PendingMessage {
@@ -2601,6 +2932,31 @@ async fn handle_association<S: AsyncRead + AsyncWrite + Unpin + Send>(
             reason: 7,
         });
     }
+    if let Some(ref allowed) = config.allowed_calling_aes {
+        let calling_norm = rq.calling_ae.trim();
+        if !allowed.iter().any(|ae| ae.trim() == calling_norm) {
+            metrics.record_dimse_rejected();
+            audit_dimse_association(peer, &rq.calling_ae, &rq.called_ae, "rejected");
+            audit.record(
+                "dimse_association",
+                "rejected",
+                None,
+                serde_json::json!({
+                    "peer": peer.to_string(),
+                    "calling_ae": rq.calling_ae,
+                    "called_ae": rq.called_ae,
+                    "reason": "calling_ae_not_recognized",
+                }),
+            );
+            let rj = encode_associate_rj(1, 1, 3);
+            write_pdu(&mut stream, PDU_ASSOCIATE_RJ, &rj).await?;
+            return Err(DimseError::Rejected {
+                result: 1,
+                diag_source: 1,
+                reason: 3,
+            });
+        }
+    }
 
     let accepted = negotiate_presentation_contexts(&rq.presentation_contexts);
     let proposed_by_id: HashMap<u8, &ProposedContext> = rq
@@ -2653,21 +3009,25 @@ async fn handle_association<S: AsyncRead + AsyncWrite + Unpin + Send>(
         }),
     );
 
+    let assoc_id = NEXT_ASSOC_ID.fetch_add(1, Ordering::Relaxed);
     tracing::debug!(
         %peer,
+        assoc_id,
         calling_ae = %rq.calling_ae,
         called_ae = %rq.called_ae,
         contexts = pc_contexts.len(),
         "DIMSE association accepted"
     );
 
-    loop {
-        let Some((pc_id, cmd, dataset_opt)) = read_dimse_message(&mut stream, &config).await?
-        else {
-            return Ok(());
-        };
+    let assoc_res: Result<(), DimseError> = async {
+        loop {
+            let Some((pc_id, cmd, streamed_dataset)) =
+                read_dimse_message_streaming(&mut stream, &config, &pc_contexts, assoc_id).await?
+            else {
+                return Ok(());
+            };
 
-        match cmd.command_field {
+            match cmd.command_field {
             CMD_C_ECHO_RQ => {
                 metrics.record_dimse_command("c_echo", "success");
                 audit_dimse_command(peer, &rq.calling_ae, "c_echo", "success", 1, false);
@@ -2703,80 +3063,215 @@ async fn handle_association<S: AsyncRead + AsyncWrite + Unpin + Send>(
             CMD_C_STORE_RQ => {
                 let sop_inst = cmd.affected_sop_instance_uid.clone().unwrap_or_default();
                 let deid_enabled = config.deid.enabled;
-                let status = if let (Some((_, ts_uid)), Some(ds_bytes)) =
-                    (pc_contexts.get(&pc_id).cloned(), dataset_opt)
-                {
-                    let sop_class = cmd.affected_sop_class_uid.clone();
-                    let part10 =
-                        build_part10_from_dimse_dataset(&sop_class, &sop_inst, &ts_uid, &ds_bytes);
-                    let deid_opt = deid_enabled.then(|| config.deid.clone());
-                    let parse_res = tokio::task::spawn_blocking(move || {
-                        parse_dicom_instances_with_deid(&[Bytes::from(part10)], deid_opt.as_ref())
-                    })
-                    .await;
-
-                    match parse_res {
-                        Ok(Ok(series)) if !series.is_empty() => match store.ingest(&series).await {
-                            Ok(report) => {
-                                metrics
-                                    .record_ingest(report.series_ingested, report.frames_ingested);
-                                metrics.record_dimse_command("c_store", "success");
-                                audit_dimse_command(
-                                    peer,
-                                    &rq.calling_ae,
-                                    "c_store",
-                                    "success",
-                                    report.frames_ingested,
-                                    deid_enabled,
-                                );
-                                audit.record(
-                                    "dimse_command",
-                                    "success",
-                                    None,
-                                    serde_json::json!({
-                                        "peer": peer.to_string(),
-                                        "calling_ae": rq.calling_ae,
-                                        "command": "c_store",
-                                        "count": report.frames_ingested,
-                                        "deidentify": deid_enabled,
-                                    }),
-                                );
-                                if let Some(ref dispatcher) = config.webhooks {
-                                    dispatcher.dispatch_event(
-                                        "study.ingested",
+                let sop_class = cmd.affected_sop_class_uid.clone();
+                let status = if let Some((_, ts_uid)) = pc_contexts.get(&pc_id).cloned() {
+                    if let Some(ref spooler) = config.spooler {
+                        let payload_opt = match streamed_dataset {
+                            StreamedDataset::Buffer(ds_bytes) => Some(SpoolPayload::Part10Bytes(
+                                Bytes::from(build_part10_from_dimse_dataset(
+                                    &sop_class, &sop_inst, &ts_uid, &ds_bytes,
+                                )),
+                            )),
+                            StreamedDataset::HeaderOnlyPart10(hdr_bytes) => {
+                                Some(SpoolPayload::Part10Bytes(hdr_bytes))
+                            }
+                            StreamedDataset::StagedFile(path) => {
+                                Some(SpoolPayload::StagedFile(path))
+                            }
+                            StreamedDataset::None => None,
+                        };
+                        if let Some(payload) = payload_opt {
+                            match spooler
+                                .accept_sop(SopEnvelope {
+                                    sop_class_uid: sop_class.clone(),
+                                    sop_instance_uid: sop_inst.clone(),
+                                    transfer_syntax_uid: ts_uid.clone(),
+                                    study_instance_uid: None,
+                                    series_instance_uid: None,
+                                    calling_ae: Some(rq.calling_ae.clone()),
+                                    called_ae: Some(rq.called_ae.clone()),
+                                    association_id: Some(assoc_id),
+                                    payload,
+                                })
+                                .await
+                            {
+                                Ok(accepted) => {
+                                    metrics.record_dimse_command("c_store", "success");
+                                    audit_dimse_command(
+                                        peer,
+                                        &rq.calling_ae,
+                                        "c_store",
+                                        "success",
+                                        1,
+                                        deid_enabled,
+                                    );
+                                    audit.record(
+                                        "dimse_command",
+                                        "success",
+                                        None,
                                         serde_json::json!({
-                                            "source": "dimse_c_store",
+                                            "peer": peer.to_string(),
+                                            "calling_ae": rq.calling_ae,
+                                            "command": "c_store",
+                                            "mode": config.ingest_mode.as_str(),
+                                            "pending_study_sops": accepted.pending_study_sops,
                                             "deidentify": deid_enabled,
-                                            "study_uids": report.study_uids,
-                                            "series_ingested": report.series_ingested,
-                                            "frames_ingested": report.frames_ingested,
                                         }),
                                     );
+                                    DIMSE_STATUS_SUCCESS
                                 }
-                                tracing::info!(
-                                    %peer,
-                                    calling_ae = %rq.calling_ae,
-                                    sop_instance_uid = %sop_inst,
-                                    frames = report.frames_ingested,
-                                    "DIMSE C-STORE ingested into Lance"
-                                );
-                                DIMSE_STATUS_SUCCESS
+                                Err(err) => {
+                                    metrics.record_dimse_command("c_store", "failure");
+                                    audit_dimse_command(
+                                        peer,
+                                        &rq.calling_ae,
+                                        "c_store",
+                                        "failure",
+                                        0,
+                                        deid_enabled,
+                                    );
+                                    tracing::warn!(%peer, %err, "DIMSE C-STORE spool accept failed");
+                                    DIMSE_STATUS_PROCESSING_FAILURE
+                                }
                             }
-                            Err(err) => {
-                                metrics.record_dimse_command("c_store", "failure");
-                                audit_dimse_command(
-                                    peer,
-                                    &rq.calling_ae,
-                                    "c_store",
-                                    "failure",
-                                    0,
-                                    deid_enabled,
-                                );
-                                tracing::warn!(%peer, %err, "DIMSE C-STORE ingest failed");
-                                DIMSE_STATUS_PROCESSING_FAILURE
+                        } else {
+                            metrics.record_dimse_command("c_store", "failure");
+                            audit_dimse_command(
+                                peer,
+                                &rq.calling_ae,
+                                "c_store",
+                                "failure",
+                                0,
+                                deid_enabled,
+                            );
+                            DIMSE_STATUS_REFUSED_UNSUPPORTED
+                        }
+                    } else {
+                        let part10_opt = match streamed_dataset {
+                            StreamedDataset::Buffer(ds_bytes) => Some(Bytes::from(
+                                build_part10_from_dimse_dataset(
+                                    &sop_class, &sop_inst, &ts_uid, &ds_bytes,
+                                ),
+                            )),
+                            StreamedDataset::HeaderOnlyPart10(hdr_bytes) => Some(hdr_bytes),
+                            StreamedDataset::StagedFile(path) => match tokio::fs::read(&path).await
+                            {
+                                Ok(b) => {
+                                    let _ = tokio::fs::remove_file(&path).await;
+                                    Some(Bytes::from(b))
+                                }
+                                Err(_) => None,
+                            },
+                            StreamedDataset::None => None,
+                        };
+                        if let Some(part10) = part10_opt {
+                            let deid_opt = deid_enabled.then(|| config.deid.clone());
+                            let parse_res = tokio::task::spawn_blocking(move || {
+                                parse_dicom_instances_with_deid(&[part10], deid_opt.as_ref())
+                            })
+                            .await;
+
+                            match parse_res {
+                                Ok(Ok(series)) if !series.is_empty() => match store.ingest(&series).await {
+                                    Ok(report) => {
+                                        metrics
+                                            .record_ingest(report.series_ingested, report.frames_ingested);
+                                        metrics.record_dimse_command("c_store", "success");
+                                        audit_dimse_command(
+                                            peer,
+                                            &rq.calling_ae,
+                                            "c_store",
+                                            "success",
+                                            report.frames_ingested,
+                                            deid_enabled,
+                                        );
+                                        audit.record(
+                                            "dimse_command",
+                                            "success",
+                                            None,
+                                            serde_json::json!({
+                                                "peer": peer.to_string(),
+                                                "calling_ae": rq.calling_ae,
+                                                "command": "c_store",
+                                                "count": report.frames_ingested,
+                                                "deidentify": deid_enabled,
+                                            }),
+                                        );
+                                        if let Some(ref dispatcher) = config.webhooks {
+                                            dispatcher.dispatch_event(
+                                                "study.ingested",
+                                                serde_json::json!({
+                                                    "source": "dimse_c_store",
+                                                    "deidentify": deid_enabled,
+                                                    "study_uids": report.study_uids,
+                                                    "series_ingested": report.series_ingested,
+                                                    "frames_ingested": report.frames_ingested,
+                                                }),
+                                            );
+                                        }
+                                        tracing::info!(
+                                            %peer,
+                                            calling_ae = %rq.calling_ae,
+                                            sop_instance_uid = %sop_inst,
+                                            frames = report.frames_ingested,
+                                            "DIMSE C-STORE ingested into Lance"
+                                        );
+                                        DIMSE_STATUS_SUCCESS
+                                    }
+                                    Err(err) => {
+                                        metrics.record_dimse_command("c_store", "failure");
+                                        audit_dimse_command(
+                                            peer,
+                                            &rq.calling_ae,
+                                            "c_store",
+                                            "failure",
+                                            0,
+                                            deid_enabled,
+                                        );
+                                        tracing::warn!(%peer, %err, "DIMSE C-STORE ingest failed");
+                                        DIMSE_STATUS_PROCESSING_FAILURE
+                                    }
+                                },
+                                Ok(Ok(_)) => {
+                                    metrics.record_dimse_command("c_store", "failure");
+                                    audit_dimse_command(
+                                        peer,
+                                        &rq.calling_ae,
+                                        "c_store",
+                                        "failure",
+                                        0,
+                                        deid_enabled,
+                                    );
+                                    DIMSE_STATUS_PROCESSING_FAILURE
+                                }
+                                Ok(Err(err)) => {
+                                    metrics.record_dimse_command("c_store", "failure");
+                                    audit_dimse_command(
+                                        peer,
+                                        &rq.calling_ae,
+                                        "c_store",
+                                        "failure",
+                                        0,
+                                        deid_enabled,
+                                    );
+                                    tracing::warn!(%peer, %err, "DIMSE C-STORE parse/decode failed");
+                                    DIMSE_STATUS_PROCESSING_FAILURE
+                                }
+                                Err(err) => {
+                                    metrics.record_dimse_command("c_store", "failure");
+                                    audit_dimse_command(
+                                        peer,
+                                        &rq.calling_ae,
+                                        "c_store",
+                                        "failure",
+                                        0,
+                                        deid_enabled,
+                                    );
+                                    tracing::warn!(%peer, %err, "DIMSE C-STORE blocking worker panicked");
+                                    DIMSE_STATUS_PROCESSING_FAILURE
+                                }
                             }
-                        },
-                        Ok(Ok(_)) => {
+                        } else {
                             metrics.record_dimse_command("c_store", "failure");
                             audit_dimse_command(
                                 peer,
@@ -2786,33 +3281,7 @@ async fn handle_association<S: AsyncRead + AsyncWrite + Unpin + Send>(
                                 0,
                                 deid_enabled,
                             );
-                            DIMSE_STATUS_PROCESSING_FAILURE
-                        }
-                        Ok(Err(err)) => {
-                            metrics.record_dimse_command("c_store", "failure");
-                            audit_dimse_command(
-                                peer,
-                                &rq.calling_ae,
-                                "c_store",
-                                "failure",
-                                0,
-                                deid_enabled,
-                            );
-                            tracing::warn!(%peer, %err, "DIMSE C-STORE parse/decode failed");
-                            DIMSE_STATUS_PROCESSING_FAILURE
-                        }
-                        Err(err) => {
-                            metrics.record_dimse_command("c_store", "failure");
-                            audit_dimse_command(
-                                peer,
-                                &rq.calling_ae,
-                                "c_store",
-                                "failure",
-                                0,
-                                deid_enabled,
-                            );
-                            tracing::warn!(%peer, %err, "DIMSE C-STORE blocking worker panicked");
-                            DIMSE_STATUS_PROCESSING_FAILURE
+                            DIMSE_STATUS_REFUSED_UNSUPPORTED
                         }
                     }
                 } else {
@@ -2847,6 +3316,10 @@ async fn handle_association<S: AsyncRead + AsyncWrite + Unpin + Send>(
                 write_pdata_message(&mut stream, pc_id, true, &rsp_bytes, peer_max_pdu).await?;
             }
             CMD_C_FIND_RQ => {
+                let dataset_opt = match streamed_dataset {
+                    StreamedDataset::Buffer(b) => Some(b),
+                    _ => None,
+                };
                 if let (Some((_, ts_uid)), Some(ds_bytes)) =
                     (pc_contexts.get(&pc_id).cloned(), dataset_opt)
                 {
@@ -2879,6 +3352,10 @@ async fn handle_association<S: AsyncRead + AsyncWrite + Unpin + Send>(
                 }
             }
             CMD_C_GET_RQ => {
+                let dataset_opt = match streamed_dataset {
+                    StreamedDataset::Buffer(b) => Some(b),
+                    _ => None,
+                };
                 if let (Some((_, ts_uid)), Some(ds_bytes)) =
                     (pc_contexts.get(&pc_id).cloned(), dataset_opt)
                 {
@@ -2916,6 +3393,10 @@ async fn handle_association<S: AsyncRead + AsyncWrite + Unpin + Send>(
                 }
             }
             CMD_C_MOVE_RQ => {
+                let dataset_opt = match streamed_dataset {
+                    StreamedDataset::Buffer(b) => Some(b),
+                    _ => None,
+                };
                 if let (Some((_, ts_uid)), Some(ds_bytes)) =
                     (pc_contexts.get(&pc_id).cloned(), dataset_opt)
                 {
@@ -2961,6 +3442,13 @@ async fn handle_association<S: AsyncRead + AsyncWrite + Unpin + Send>(
             }
         }
     }
+    }
+    .await;
+
+    if let Some(ref spooler) = config.spooler {
+        spooler.notify_association_released(assoc_id).await;
+    }
+    assoc_res
 }
 
 async fn wait_for_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {

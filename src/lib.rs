@@ -23,6 +23,7 @@ pub mod qido;
 pub mod render;
 pub mod schema;
 pub mod seg;
+pub mod spool;
 pub mod sql;
 pub mod sr;
 pub mod store;

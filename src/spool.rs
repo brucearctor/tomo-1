@@ -1,0 +1,1507 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Cursor, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use dicom_dictionary_std::{tags, uids};
+use dicom_object::{FileDicomObject, FileMetaTableBuilder, InMemDicomObject, OpenFileOptions};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::sync::{Mutex, Notify};
+
+use crate::deid::DeidConfig;
+use crate::dicom_ingest::{parse_dicom_instances_with_deid, IngestError, IngestedSeries};
+use crate::metrics::AppMetrics;
+use crate::store::{DicomLanceStore, StoreError};
+use crate::webhooks::WebhookDispatcher;
+
+/// Controls how DIMSE C-STORE studies are ingested and stored by the gateway.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IngestMode {
+    /// Legacy full Lance ingestion (metadata + decoded PixelData frames).
+    #[default]
+    Lance,
+    /// Metadata + SR/SEG/GSPS only: strips PixelData `(7FE0,0010)` from image SOPs before Lance commit.
+    HeaderOnly,
+    /// Stages atomic Part 10 files to disk + emits `manifest.json` and `study.assembled` webhook; skips Lance write.
+    Staging,
+    /// Stages Part 10 files + writes Lance + emits `manifest.json` and `study.assembled` webhook.
+    Both,
+}
+
+impl IngestMode {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "lance" => Ok(Self::Lance),
+            "header_only" | "headeronly" => Ok(Self::HeaderOnly),
+            "staging" => Ok(Self::Staging),
+            "both" => Ok(Self::Both),
+            other => Err(format!(
+                "unsupported ingest mode {other:?}; expected lance, header_only, staging, or both"
+            )),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Lance => "lance",
+            Self::HeaderOnly => "header_only",
+            Self::Staging => "staging",
+            Self::Both => "both",
+        }
+    }
+
+    pub fn writes_lance(&self) -> bool {
+        matches!(self, Self::Lance | Self::HeaderOnly | Self::Both)
+    }
+
+    pub fn stages_part10(&self) -> bool {
+        matches!(self, Self::Staging | Self::Both)
+    }
+
+    pub fn strips_pixel_data_for_images(&self) -> bool {
+        matches!(self, Self::HeaderOnly)
+    }
+}
+
+impl fmt::Display for IngestMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Returns `true` for non-pixel clinical/AI result SOP classes (SR, GSPS, SEG, Encapsulated Docs)
+/// whose full dataset should be preserved even in `header_only` mode.
+pub fn is_non_pixel_result_sop_class(sop_class_uid: &str) -> bool {
+    let uid = sop_class_uid.trim();
+    uid.starts_with("1.2.840.10008.5.1.4.1.1.88.")
+        || uid.starts_with("1.2.840.10008.5.1.4.1.1.11.")
+        || uid.starts_with("1.2.840.10008.5.1.4.1.1.66.")
+        || uid.starts_with("1.2.840.10008.5.1.4.1.1.104.")
+        || uid == "1.2.840.10008.5.1.4.1.1.67"
+        || uid == "1.2.840.10008.5.1.4.1.1.131"
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SpoolError {
+    #[error("spool configuration error: {0}")]
+    Config(String),
+    #[error("spool I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("spool JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("spool DICOM error: {0}")]
+    Dicom(String),
+    #[error("spool ingest error: {0}")]
+    Ingest(#[from] IngestError),
+    #[error("spool store error: {0}")]
+    Store(#[from] StoreError),
+    #[error("spool background task join error: {0}")]
+    Join(#[from] tokio::task::JoinError),
+}
+
+impl From<dicom_object::ReadError> for SpoolError {
+    fn from(err: dicom_object::ReadError) -> Self {
+        Self::Dicom(err.to_string())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SpoolConfig {
+    pub spool_dir: PathBuf,
+    pub ingest_mode: IngestMode,
+    pub grace_ms: u64,
+    pub idle_debounce_ms: u64,
+    pub max_study_wait_ms: u64,
+    pub scan_interval_ms: u64,
+    pub deid: Option<DeidConfig>,
+}
+
+impl Default for SpoolConfig {
+    fn default() -> Self {
+        Self {
+            spool_dir: PathBuf::from("./tomo-spool"),
+            ingest_mode: IngestMode::Lance,
+            grace_ms: 500,
+            idle_debounce_ms: 5_000,
+            max_study_wait_ms: 60_000,
+            scan_interval_ms: 100,
+            deid: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum SpoolPayload {
+    Part10Bytes(Bytes),
+    StagedFile(PathBuf),
+}
+
+#[derive(Debug, Clone)]
+pub struct SopEnvelope {
+    pub sop_class_uid: String,
+    pub sop_instance_uid: String,
+    pub transfer_syntax_uid: String,
+    pub study_instance_uid: Option<String>,
+    pub series_instance_uid: Option<String>,
+    pub calling_ae: Option<String>,
+    pub called_ae: Option<String>,
+    pub association_id: Option<u64>,
+    pub payload: SpoolPayload,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AcceptOutcome {
+    pub study_instance_uid: String,
+    pub series_instance_uid: String,
+    pub sop_instance_uid: String,
+    pub staged_path: PathBuf,
+    pub pending_study_sops: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManifestSeriesEntry {
+    pub series_instance_uid: String,
+    pub modality: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series_number: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series_description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manufacturer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manufacturer_model_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_serial_number: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scanner_software_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub convolution_kernel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconstruction_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice_thickness_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctdi_vol: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub institution_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub station_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub study_time: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub referenced_series_uids: Vec<String>,
+    pub instance_count: i32,
+    pub frame_count: i32,
+    pub rows: i32,
+    pub columns: i32,
+    pub spacing_x_mm: f64,
+    pub spacing_y_mm: f64,
+    pub spacing_z_mm: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub staged_part10_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudyManifest {
+    pub schema_version: String,
+    pub study_instance_uid: String,
+    pub study_uid_sha256: String,
+    pub ingest_mode: IngestMode,
+    pub assembled_at_micros: i64,
+    pub receive_count: u64,
+    pub is_duplicate_resend: bool,
+    pub series_uid_set_hash: String,
+    pub sop_count: usize,
+    pub lance_series_ingested: usize,
+    pub lance_frames_ingested: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calling_aes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub called_aes: Vec<String>,
+    pub series: Vec<ManifestSeriesEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssembledStudySummary {
+    pub study_uid_sha256: String,
+    pub series_uid_set_hash: String,
+    pub manifest_path: PathBuf,
+    pub manifest_claim_uri: String,
+    pub ingest_mode: IngestMode,
+    pub sop_count: usize,
+    pub series_count: usize,
+    pub modalities: Vec<String>,
+    pub calling_aes: Vec<String>,
+    pub called_aes: Vec<String>,
+    pub receive_count: u64,
+    pub is_duplicate_resend: bool,
+    pub lance_series_ingested: usize,
+    pub lance_frames_ingested: usize,
+    pub assembled_at_micros: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum JournalEntry {
+    SopReceived {
+        study_uid: String,
+        study_uid_sha256: String,
+        series_uid: String,
+        sop_class_uid: String,
+        sop_instance_uid: String,
+        transfer_syntax_uid: String,
+        rel_staged_path: String,
+        #[serde(default)]
+        calling_ae: Option<String>,
+        #[serde(default)]
+        called_ae: Option<String>,
+        ts_micros: i64,
+    },
+    StudyAssembled {
+        study_uid: String,
+        study_uid_sha256: String,
+        series_uid_set_hash: String,
+        receive_count: u64,
+        ts_micros: i64,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct PendingSop {
+    series_uid: String,
+    sop_class_uid: String,
+    sop_instance_uid: String,
+    rel_staged_path: String,
+    staged_path: PathBuf,
+    calling_ae: Option<String>,
+    called_ae: Option<String>,
+    cached_bytes: Option<Bytes>,
+}
+
+#[derive(Debug)]
+struct PendingStudy {
+    study_uid: String,
+    study_uid_sha256: String,
+    first_seen_at: Instant,
+    last_sop_at: Instant,
+    released_at: Option<Instant>,
+    active_associations: BTreeSet<u64>,
+    sops: BTreeMap<String, PendingSop>,
+}
+
+#[derive(Debug, Clone)]
+struct ResendHistory {
+    series_uid_set_hash: String,
+    receive_count: u64,
+}
+
+#[derive(Debug, Default)]
+struct SpoolState {
+    pending: BTreeMap<String, PendingStudy>,
+    assembled_history: BTreeMap<String, ResendHistory>,
+}
+
+impl fmt::Debug for StudySpooler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StudySpooler")
+            .field("spool_dir", &self.config.spool_dir)
+            .field("ingest_mode", &self.config.ingest_mode)
+            .finish()
+    }
+}
+
+pub struct StudySpooler {
+    config: SpoolConfig,
+    store: Option<Arc<DicomLanceStore>>,
+    webhooks: Option<Arc<WebhookDispatcher>>,
+    metrics: Option<Arc<AppMetrics>>,
+    state: Mutex<SpoolState>,
+    journal_lock: Mutex<()>,
+    flush_lock: Mutex<()>,
+    shutdown_flag: AtomicBool,
+    wake: Notify,
+    next_seq: AtomicU64,
+    bg_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+fn now_micros() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_micros() as i64)
+        .unwrap_or(0)
+}
+
+pub fn sha256_hex(input: &str) -> String {
+    use std::fmt::Write as _;
+    let digest = Sha256::digest(input.as_bytes());
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn short_hash_16(hex_str: &str) -> &str {
+    &hex_str[..hex_str.len().min(16)]
+}
+
+fn opt_tag_str(obj: &InMemDicomObject, tag: dicom_core::Tag) -> Option<String> {
+    let elem = obj.element_opt(tag).ok().flatten()?;
+    let s = elem.to_str().ok()?;
+    let trimmed = s.trim().trim_end_matches('\0').trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Serializes a header-only `FileDicomObject` (after `read_until(tags::PIXEL_DATA)`) into clean Explicit VR LE Part 10 bytes.
+pub fn serialize_header_only_obj(
+    mut obj: FileDicomObject<InMemDicomObject>,
+    fallback_sop_class_uid: &str,
+    fallback_sop_instance_uid: &str,
+) -> Result<Bytes, SpoolError> {
+    obj.remove_element(tags::PIXEL_DATA);
+    let sop_class = opt_tag_str(&obj, tags::SOP_CLASS_UID)
+        .unwrap_or_else(|| fallback_sop_class_uid.to_string());
+    let sop_inst = opt_tag_str(&obj, tags::SOP_INSTANCE_UID)
+        .unwrap_or_else(|| fallback_sop_instance_uid.to_string());
+    let inner = obj.into_inner();
+    let rebuilt = inner
+        .with_meta(
+            FileMetaTableBuilder::new()
+                .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                .media_storage_sop_class_uid(sop_class)
+                .media_storage_sop_instance_uid(sop_inst),
+        )
+        .map_err(|e| SpoolError::Dicom(e.to_string()))?;
+    let mut out = Vec::with_capacity(4096);
+    rebuilt
+        .write_all(&mut out)
+        .map_err(|e| SpoolError::Dicom(e.to_string()))?;
+    Ok(Bytes::from(out))
+}
+
+/// Strips PixelData `(7FE0,0010)` from in-memory Part 10 bytes using `OpenFileOptions::read_until(tags::PIXEL_DATA)`.
+pub fn strip_pixel_data_from_part10_bytes(
+    raw_part10: &[u8],
+    sop_class_uid: &str,
+    sop_instance_uid: &str,
+) -> Result<Bytes, SpoolError> {
+    let obj = OpenFileOptions::new()
+        .read_until(tags::PIXEL_DATA)
+        .from_reader(Cursor::new(raw_part10))?;
+    serialize_header_only_obj(obj, sop_class_uid, sop_instance_uid)
+}
+
+/// Reads a Part 10 file on disk only up to `(7FE0,0010)` and serializes header-only Part 10 bytes.
+pub fn strip_pixel_data_from_part10_file(
+    path: &Path,
+    sop_class_uid: &str,
+    sop_instance_uid: &str,
+) -> Result<Bytes, SpoolError> {
+    let obj = OpenFileOptions::new()
+        .read_until(tags::PIXEL_DATA)
+        .open_file(path)?;
+    serialize_header_only_obj(obj, sop_class_uid, sop_instance_uid)
+}
+
+fn extract_study_series_uids_from_reader<R: std::io::Read>(
+    reader: R,
+) -> Result<(String, String), SpoolError> {
+    let obj = OpenFileOptions::new()
+        .read_until(tags::PIXEL_DATA)
+        .from_reader(reader)?;
+    let study_uid = opt_tag_str(&obj, tags::STUDY_INSTANCE_UID)
+        .ok_or_else(|| SpoolError::Dicom("missing StudyInstanceUID (0020,000D)".to_string()))?;
+    let series_uid = opt_tag_str(&obj, tags::SERIES_INSTANCE_UID)
+        .ok_or_else(|| SpoolError::Dicom("missing SeriesInstanceUID (0020,000E)".to_string()))?;
+    Ok((study_uid, series_uid))
+}
+
+fn extract_study_series_uids_from_file(path: &Path) -> Result<(String, String), SpoolError> {
+    let obj = OpenFileOptions::new()
+        .read_until(tags::PIXEL_DATA)
+        .open_file(path)?;
+    let study_uid = opt_tag_str(&obj, tags::STUDY_INSTANCE_UID)
+        .ok_or_else(|| SpoolError::Dicom("missing StudyInstanceUID (0020,000D)".to_string()))?;
+    let series_uid = opt_tag_str(&obj, tags::SERIES_INSTANCE_UID)
+        .ok_or_else(|| SpoolError::Dicom("missing SeriesInstanceUID (0020,000E)".to_string()))?;
+    Ok((study_uid, series_uid))
+}
+
+fn compute_series_uid_set_hash(series_uids: &BTreeSet<String>) -> String {
+    let joined = series_uids
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    sha256_hex(&joined)
+}
+
+fn append_journal_entry_sync(journal_path: &Path, entry: &JournalEntry) -> Result<(), SpoolError> {
+    let mut line = serde_json::to_string(entry)?;
+    line.push('\n');
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(journal_path)?;
+    file.write_all(line.as_bytes())?;
+    file.sync_data()?;
+    Ok(())
+}
+
+fn write_atomic_file_sync(dest: &Path, bytes: &[u8]) -> Result<(), SpoolError> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = dest.with_extension(format!(
+        "part.{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    {
+        let mut file = File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp, dest)?;
+    Ok(())
+}
+
+fn move_file_atomic_sync(src: &Path, dest: &Path) -> Result<(), SpoolError> {
+    if src == dest {
+        return Ok(());
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match fs::rename(src, dest) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            let bytes = fs::read(src)?;
+            write_atomic_file_sync(dest, &bytes)?;
+            let _ = fs::remove_file(src);
+            Ok(())
+        }
+    }
+}
+
+fn replay_journal(
+    spool_dir: &Path,
+    journal_path: &Path,
+) -> Result<(SpoolState, usize), SpoolError> {
+    let mut state = SpoolState::default();
+    if !journal_path.exists() {
+        return Ok((state, 0));
+    }
+
+    let file = File::open(journal_path)?;
+    let reader = BufReader::new(file);
+    let lines: Vec<String> = reader.lines().collect::<Result<Vec<_>, _>>()?;
+    let total = lines.len();
+    let recovered_at = Instant::now();
+    let mut recovered_sops = 0usize;
+
+    for (idx, line) in lines.into_iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let entry: JournalEntry = match serde_json::from_str(trimmed) {
+            Ok(e) => e,
+            Err(err) => {
+                if idx + 1 == total {
+                    tracing::warn!(
+                        error = %err,
+                        journal = %journal_path.display(),
+                        "ignoring truncated trailing WAL line during spool recovery"
+                    );
+                    break;
+                }
+                return Err(SpoolError::Json(err));
+            }
+        };
+
+        match entry {
+            JournalEntry::SopReceived {
+                study_uid,
+                study_uid_sha256,
+                series_uid,
+                sop_class_uid,
+                sop_instance_uid,
+                transfer_syntax_uid: _,
+                rel_staged_path,
+                calling_ae,
+                called_ae,
+                ..
+            } => {
+                let staged_path = spool_dir.join(&rel_staged_path);
+                if !staged_path.exists() {
+                    tracing::warn!(
+                        sop_instance_uid = %sop_instance_uid,
+                        staged_path = %staged_path.display(),
+                        "missing staged file during WAL replay; skipping orphaned entry"
+                    );
+                    continue;
+                }
+                let study = state
+                    .pending
+                    .entry(study_uid.clone())
+                    .or_insert_with(|| PendingStudy {
+                        study_uid,
+                        study_uid_sha256,
+                        first_seen_at: recovered_at,
+                        last_sop_at: recovered_at,
+                        released_at: Some(recovered_at),
+                        active_associations: BTreeSet::new(),
+                        sops: BTreeMap::new(),
+                    });
+                study.sops.insert(
+                    sop_instance_uid.clone(),
+                    PendingSop {
+                        series_uid,
+                        sop_class_uid,
+                        sop_instance_uid,
+                        rel_staged_path,
+                        staged_path,
+                        calling_ae,
+                        called_ae,
+                        cached_bytes: None,
+                    },
+                );
+                recovered_sops += 1;
+            }
+            JournalEntry::StudyAssembled {
+                study_uid,
+                study_uid_sha256,
+                series_uid_set_hash,
+                receive_count,
+                ..
+            } => {
+                state.pending.remove(&study_uid);
+                state.assembled_history.insert(
+                    study_uid_sha256,
+                    ResendHistory {
+                        series_uid_set_hash,
+                        receive_count,
+                    },
+                );
+            }
+        }
+    }
+
+    Ok((state, recovered_sops))
+}
+
+impl StudySpooler {
+    /// Opens or initializes a durable WAL-backed study spooler and starts its background debounce task.
+    pub fn open(
+        config: SpoolConfig,
+        store: Option<Arc<DicomLanceStore>>,
+        webhooks: Option<Arc<WebhookDispatcher>>,
+        metrics: Option<Arc<AppMetrics>>,
+    ) -> Result<Arc<Self>, SpoolError> {
+        if config.ingest_mode.writes_lance() && store.is_none() {
+            return Err(SpoolError::Config(format!(
+                "ingest_mode={} requires a DicomLanceStore instance",
+                config.ingest_mode
+            )));
+        }
+
+        fs::create_dir_all(config.spool_dir.join("staging"))?;
+        fs::create_dir_all(config.spool_dir.join("inflight"))?;
+        fs::create_dir_all(config.spool_dir.join("incoming"))?;
+        fs::create_dir_all(config.spool_dir.join("manifests"))?;
+
+        // Remove incomplete streaming `.part` files left by a prior hard crash.
+        if let Ok(entries) = fs::read_dir(config.spool_dir.join("incoming")) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+
+        let journal_path = config.spool_dir.join("journal.ndjson");
+        let (state, recovered_sops) = replay_journal(&config.spool_dir, &journal_path)?;
+        let active_studies = state.pending.len();
+        if let Some(m) = &metrics {
+            m.set_spool_studies_active(active_studies);
+        }
+        if active_studies > 0 || recovered_sops > 0 {
+            tracing::info!(
+                active_studies = active_studies,
+                recovered_sops = recovered_sops,
+                spool_dir = %config.spool_dir.display(),
+                "recovered pending study batches from WAL journal"
+            );
+        }
+
+        let spooler = Arc::new(Self {
+            config,
+            store,
+            webhooks,
+            metrics,
+            state: Mutex::new(state),
+            journal_lock: Mutex::new(()),
+            flush_lock: Mutex::new(()),
+            shutdown_flag: AtomicBool::new(false),
+            wake: Notify::new(),
+            next_seq: AtomicU64::new(1),
+            bg_handle: Mutex::new(None),
+        });
+
+        let bg_ref = Arc::clone(&spooler);
+        let handle = tokio::spawn(async move {
+            bg_ref.debounce_loop().await;
+        });
+        if let Ok(mut slot) = spooler.bg_handle.try_lock() {
+            *slot = Some(handle);
+        }
+
+        Ok(spooler)
+    }
+
+    pub fn spool_dir(&self) -> &Path {
+        &self.config.spool_dir
+    }
+
+    pub fn ingest_mode(&self) -> IngestMode {
+        self.config.ingest_mode
+    }
+
+    /// Allocates a unique `.part` path on the same filesystem as `spool_dir` for zero-copy streaming C-STORE writes.
+    pub fn next_incoming_part_path(&self, assoc_id: u64) -> PathBuf {
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        self.config
+            .spool_dir
+            .join("incoming")
+            .join(format!("assoc_{assoc_id}_{seq}.part"))
+    }
+
+    pub async fn active_study_count(&self) -> usize {
+        self.state.lock().await.pending.len()
+    }
+
+    /// Durably accepts a received SOP instance into its study batch and appends to `journal.ndjson`.
+    pub async fn accept_sop(&self, envelope: SopEnvelope) -> Result<AcceptOutcome, SpoolError> {
+        let SopEnvelope {
+            sop_class_uid,
+            sop_instance_uid,
+            transfer_syntax_uid,
+            study_instance_uid,
+            series_instance_uid,
+            calling_ae,
+            called_ae,
+            association_id,
+            payload,
+        } = envelope;
+
+        let spool_dir = self.config.spool_dir.clone();
+        let stages_part10 = self.config.ingest_mode.stages_part10();
+        let strip_headers = self.config.ingest_mode.strips_pixel_data_for_images()
+            && !is_non_pixel_result_sop_class(&sop_class_uid);
+
+        let prepared = tokio::task::spawn_blocking(move || -> Result<_, SpoolError> {
+            let (mut study_uid_opt, mut series_uid_opt) = (study_instance_uid, series_instance_uid);
+
+            let (cached_bytes, tmp_source_path): (Option<Bytes>, Option<PathBuf>) = match payload {
+                SpoolPayload::Part10Bytes(bytes) => {
+                    let final_bytes = if strip_headers {
+                        strip_pixel_data_from_part10_bytes(
+                            &bytes,
+                            &sop_class_uid,
+                            &sop_instance_uid,
+                        )?
+                    } else {
+                        bytes
+                    };
+                    if study_uid_opt.is_none() || series_uid_opt.is_none() {
+                        let (st, se) =
+                            extract_study_series_uids_from_reader(Cursor::new(&final_bytes))?;
+                        study_uid_opt.get_or_insert(st);
+                        series_uid_opt.get_or_insert(se);
+                    }
+                    (Some(final_bytes), None)
+                }
+                SpoolPayload::StagedFile(path) => {
+                    if strip_headers {
+                        let hdr_bytes = strip_pixel_data_from_part10_file(
+                            &path,
+                            &sop_class_uid,
+                            &sop_instance_uid,
+                        )?;
+                        let (st, se) =
+                            extract_study_series_uids_from_reader(Cursor::new(&hdr_bytes))?;
+                        study_uid_opt.get_or_insert(st);
+                        series_uid_opt.get_or_insert(se);
+                        let _ = fs::remove_file(&path);
+                        (Some(hdr_bytes), None)
+                    } else {
+                        if study_uid_opt.is_none() || series_uid_opt.is_none() {
+                            let (st, se) = extract_study_series_uids_from_file(&path)?;
+                            study_uid_opt.get_or_insert(st);
+                            series_uid_opt.get_or_insert(se);
+                        }
+                        (None, Some(path))
+                    }
+                }
+            };
+
+            let study_uid = study_uid_opt
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| SpoolError::Dicom("empty StudyInstanceUID".to_string()))?;
+            let series_uid = series_uid_opt
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| SpoolError::Dicom("empty SeriesInstanceUID".to_string()))?;
+
+            let study_uid_sha256 = sha256_hex(&study_uid);
+            let sop_hash = sha256_hex(&sop_instance_uid);
+            let bucket = if stages_part10 { "staging" } else { "inflight" };
+            let rel_staged_path = format!(
+                "{bucket}/{}/{}.dcm",
+                short_hash_16(&study_uid_sha256),
+                short_hash_16(&sop_hash)
+            );
+            let dest_path = spool_dir.join(&rel_staged_path);
+
+            if let Some(src_path) = tmp_source_path {
+                move_file_atomic_sync(&src_path, &dest_path)?;
+            } else if let Some(ref bytes) = cached_bytes {
+                write_atomic_file_sync(&dest_path, bytes)?;
+            }
+
+            Ok((
+                study_uid,
+                study_uid_sha256,
+                series_uid,
+                sop_class_uid,
+                sop_instance_uid,
+                transfer_syntax_uid,
+                rel_staged_path,
+                dest_path,
+                cached_bytes,
+            ))
+        })
+        .await??;
+
+        let (
+            study_uid,
+            study_uid_sha256,
+            series_uid,
+            sop_class_uid,
+            sop_instance_uid,
+            transfer_syntax_uid,
+            rel_staged_path,
+            dest_path,
+            cached_bytes,
+        ) = prepared;
+
+        let journal_entry = JournalEntry::SopReceived {
+            study_uid: study_uid.clone(),
+            study_uid_sha256: study_uid_sha256.clone(),
+            series_uid: series_uid.clone(),
+            sop_class_uid: sop_class_uid.clone(),
+            sop_instance_uid: sop_instance_uid.clone(),
+            transfer_syntax_uid: transfer_syntax_uid.clone(),
+            rel_staged_path: rel_staged_path.clone(),
+            calling_ae: calling_ae.clone(),
+            called_ae: called_ae.clone(),
+            ts_micros: now_micros(),
+        };
+
+        {
+            let _j_guard = self.journal_lock.lock().await;
+            let journal_path = self.config.spool_dir.join("journal.ndjson");
+            tokio::task::spawn_blocking(move || append_journal_entry_sync(&journal_path, &journal_entry))
+                .await??;
+        }
+
+        let now = Instant::now();
+        let (pending_study_sops, active_studies) = {
+            let mut st = self.state.lock().await;
+            let study = st
+                .pending
+                .entry(study_uid.clone())
+                .or_insert_with(|| PendingStudy {
+                    study_uid: study_uid.clone(),
+                    study_uid_sha256,
+                    first_seen_at: now,
+                    last_sop_at: now,
+                    released_at: None,
+                    active_associations: BTreeSet::new(),
+                    sops: BTreeMap::new(),
+                });
+            study.last_sop_at = now;
+            if let Some(aid) = association_id {
+                study.active_associations.insert(aid);
+                study.released_at = None;
+            }
+            study.sops.insert(
+                sop_instance_uid.clone(),
+                PendingSop {
+                    series_uid: series_uid.clone(),
+                    sop_class_uid,
+                    sop_instance_uid: sop_instance_uid.clone(),
+                    rel_staged_path,
+                    staged_path: dest_path.clone(),
+                    calling_ae,
+                    called_ae,
+                    cached_bytes,
+                },
+            );
+            (study.sops.len(), st.pending.len())
+        };
+
+        if let Some(m) = &self.metrics {
+            m.set_spool_studies_active(active_studies);
+        }
+        self.wake.notify_one();
+
+        Ok(AcceptOutcome {
+            study_instance_uid: study_uid,
+            series_instance_uid: series_uid,
+            sop_instance_uid,
+            staged_path: dest_path,
+            pending_study_sops,
+        })
+    }
+
+    /// Marks an association as released/closed, arming the `grace_ms` settle window for any pending
+    /// studies that no longer have an active open association writing into them.
+    pub async fn notify_association_released(&self, assoc_id: u64) {
+        let now = Instant::now();
+        let mut armed = false;
+        {
+            let mut st = self.state.lock().await;
+            for study in st.pending.values_mut() {
+                if study.active_associations.remove(&assoc_id) && study.active_associations.is_empty()
+                {
+                    study.released_at = Some(now);
+                    armed = true;
+                }
+            }
+        }
+        if armed {
+            self.wake.notify_one();
+        }
+    }
+
+    /// Flushes all pending studies whose dual debounce timers have elapsed.
+    pub async fn flush_ready_now(&self) -> Result<Vec<AssembledStudySummary>, SpoolError> {
+        let now = Instant::now();
+        let grace = Duration::from_millis(self.config.grace_ms);
+        let idle = Duration::from_millis(self.config.idle_debounce_ms);
+        let max_wait = Duration::from_millis(self.config.max_study_wait_ms);
+
+        let due_uids: Vec<String> = {
+            let st = self.state.lock().await;
+            st.pending
+                .iter()
+                .filter_map(|(uid, study)| {
+                    let hit_max = now.saturating_duration_since(study.first_seen_at) >= max_wait;
+                    let hit_grace = study.active_associations.is_empty()
+                        && study
+                            .released_at
+                            .is_some_and(|rel| now.saturating_duration_since(rel) >= grace);
+                    let hit_idle = now.saturating_duration_since(study.last_sop_at) >= idle;
+                    (hit_max || hit_grace || hit_idle).then(|| uid.clone())
+                })
+                .collect()
+        };
+
+        self.flush_study_keys(due_uids).await
+    }
+
+    /// Immediately flushes all currently pending study batches regardless of debounce timers.
+    pub async fn flush_all(&self) -> Result<Vec<AssembledStudySummary>, SpoolError> {
+        let all_uids: Vec<String> = {
+            let st = self.state.lock().await;
+            st.pending.keys().cloned().collect()
+        };
+        self.flush_study_keys(all_uids).await
+    }
+
+    /// Gracefully stops the background debouncer task and flushes any remaining pending studies.
+    pub async fn shutdown(&self) -> Result<Vec<AssembledStudySummary>, SpoolError> {
+        self.shutdown_flag.store(true, Ordering::SeqCst);
+        self.wake.notify_waiters();
+        let handle = { self.bg_handle.lock().await.take() };
+        if let Some(h) = handle {
+            let _ = h.await;
+        }
+        self.flush_all().await
+    }
+
+    async fn debounce_loop(self: Arc<Self>) {
+        let tick = Duration::from_millis(self.config.scan_interval_ms.max(10));
+        loop {
+            if self.shutdown_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            if let Err(err) = self.flush_ready_now().await {
+                tracing::error!(error = %err, "study spooler debounced flush failed");
+            }
+            tokio::select! {
+                _ = self.wake.notified() => {},
+                _ = tokio::time::sleep(tick) => {},
+            }
+        }
+    }
+
+    async fn flush_study_keys(
+        &self,
+        study_uids: Vec<String>,
+    ) -> Result<Vec<AssembledStudySummary>, SpoolError> {
+        if study_uids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let _flush_guard = self.flush_lock.lock().await;
+        let mut results = Vec::with_capacity(study_uids.len());
+
+        for uid in study_uids {
+            let batch_opt = {
+                let mut st = self.state.lock().await;
+                let removed = st.pending.remove(&uid);
+                let remaining = st.pending.len();
+                if let Some(m) = &self.metrics {
+                    m.set_spool_studies_active(remaining);
+                }
+                removed
+            };
+            if let Some(batch) = batch_opt {
+                let summary = self.assemble_and_commit_batch(batch).await?;
+                results.push(summary);
+            }
+        }
+        Ok(results)
+    }
+
+    async fn assemble_and_commit_batch(
+        &self,
+        batch: PendingStudy,
+    ) -> Result<AssembledStudySummary, SpoolError> {
+        let started = Instant::now();
+        let study_uid = batch.study_uid;
+        let study_uid_sha256 = batch.study_uid_sha256;
+        let sop_count = batch.sops.len();
+        let ingest_mode = self.config.ingest_mode;
+
+        let mut series_uids = BTreeSet::new();
+        let mut calling_aes = BTreeSet::new();
+        let mut called_aes = BTreeSet::new();
+        let mut staged_paths_by_series: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+        for sop in batch.sops.values() {
+            series_uids.insert(sop.series_uid.clone());
+            if let Some(ae) = sop.calling_ae.as_ref().filter(|s| !s.is_empty()) {
+                calling_aes.insert(ae.clone());
+            }
+            if let Some(ae) = sop.called_ae.as_ref().filter(|s| !s.is_empty()) {
+                called_aes.insert(ae.clone());
+            }
+            if ingest_mode.stages_part10() {
+                staged_paths_by_series
+                    .entry(sop.series_uid.clone())
+                    .or_default()
+                    .push(sop.rel_staged_path.clone());
+            }
+        }
+
+        let series_uid_set_hash = compute_series_uid_set_hash(&series_uids);
+        let (receive_count, is_duplicate_resend) = {
+            let st = self.state.lock().await;
+            let prev = st.assembled_history.get(&study_uid_sha256);
+            let count = prev.map_or(1, |h| h.receive_count + 1);
+            let is_dup = prev.is_some_and(|h| h.series_uid_set_hash == series_uid_set_hash);
+            (count, is_dup)
+        };
+
+        let sops_vec: Vec<PendingSop> = batch.sops.into_values().collect();
+        let deid_cfg = self.config.deid.clone();
+
+        // In staging-only mode or duplicate resend, extract headers only without pixel decoding.
+        let header_only_parse = !ingest_mode.writes_lance() || is_duplicate_resend;
+        let parsed_series: Vec<IngestedSeries> = tokio::task::spawn_blocking(move || {
+            let mut raw_files = Vec::with_capacity(sops_vec.len());
+            for sop in sops_vec {
+                let bytes = if header_only_parse {
+                    if is_non_pixel_result_sop_class(&sop.sop_class_uid) {
+                        match sop.cached_bytes {
+                            Some(b) => b,
+                            None => Bytes::from(fs::read(&sop.staged_path)?),
+                        }
+                    } else if let Some(b) = sop.cached_bytes {
+                        strip_pixel_data_from_part10_bytes(
+                            &b,
+                            &sop.sop_class_uid,
+                            &sop.sop_instance_uid,
+                        )?
+                    } else {
+                        strip_pixel_data_from_part10_file(
+                            &sop.staged_path,
+                            &sop.sop_class_uid,
+                            &sop.sop_instance_uid,
+                        )?
+                    }
+                } else {
+                    match sop.cached_bytes {
+                        Some(b) => b,
+                        None => Bytes::from(fs::read(&sop.staged_path)?),
+                    }
+                };
+                raw_files.push(bytes);
+            }
+            parse_dicom_instances_with_deid(&raw_files, deid_cfg.as_ref()).map_err(SpoolError::from)
+        })
+        .await??;
+
+        let mut lance_series_ingested = 0usize;
+        let mut lance_frames_ingested = 0usize;
+        if ingest_mode.writes_lance() && !is_duplicate_resend {
+            if let Some(store) = &self.store {
+                let report = store.ingest(&parsed_series).await?;
+                lance_series_ingested = report.series_ingested;
+                lance_frames_ingested = report.frames_ingested;
+                if let Some(m) = &self.metrics {
+                    m.record_ingest(report.series_ingested, report.frames_ingested);
+                }
+            }
+        }
+
+        let assembled_at_micros = now_micros();
+        let mut modalities_set = BTreeSet::new();
+        let mut manifest_series = Vec::with_capacity(parsed_series.len());
+
+        for item in &parsed_series {
+            let sr = &item.series;
+            if !sr.modality.is_empty() {
+                modalities_set.insert(sr.modality.clone());
+            }
+            let staged_part10_paths = staged_paths_by_series
+                .remove(&sr.series_instance_uid)
+                .unwrap_or_default();
+            manifest_series.push(ManifestSeriesEntry {
+                series_instance_uid: sr.series_instance_uid.clone(),
+                modality: sr.modality.clone(),
+                series_number: Some(sr.series_number),
+                series_description: (!sr.series_description.is_empty())
+                    .then(|| sr.series_description.clone()),
+                protocol_name: sr.protocol_name.clone(),
+                manufacturer: sr.manufacturer.clone(),
+                manufacturer_model_name: sr.manufacturer_model_name.clone(),
+                device_serial_number: sr.device_serial_number.clone(),
+                scanner_software_version: sr.scanner_software_version.clone(),
+                convolution_kernel: sr.convolution_kernel.clone(),
+                reconstruction_method: sr.reconstruction_method.clone(),
+                slice_thickness_mm: sr.slice_thickness_mm,
+                ctdi_vol: sr.ctdi_vol,
+                institution_name: sr.institution_name.clone(),
+                station_name: sr.station_name.clone(),
+                study_time: sr.study_time.clone(),
+                referenced_series_uids: sr.referenced_series_uids.clone(),
+                instance_count: sr.instance_count,
+                frame_count: sr.frame_count,
+                rows: sr.rows,
+                columns: sr.columns,
+                spacing_x_mm: sr.spacing_x_mm,
+                spacing_y_mm: sr.spacing_y_mm,
+                spacing_z_mm: sr.spacing_z_mm,
+                staged_part10_paths,
+            });
+        }
+
+        let calling_aes_vec: Vec<String> = calling_aes.into_iter().collect();
+        let called_aes_vec: Vec<String> = called_aes.into_iter().collect();
+        let modalities_vec: Vec<String> = modalities_set.into_iter().collect();
+
+        let manifest = StudyManifest {
+            schema_version: "1.0".to_string(),
+            study_instance_uid: study_uid.clone(),
+            study_uid_sha256: study_uid_sha256.clone(),
+            ingest_mode,
+            assembled_at_micros,
+            receive_count,
+            is_duplicate_resend,
+            series_uid_set_hash: series_uid_set_hash.clone(),
+            sop_count,
+            lance_series_ingested,
+            lance_frames_ingested,
+            calling_aes: calling_aes_vec.clone(),
+            called_aes: called_aes_vec.clone(),
+            series: manifest_series,
+        };
+
+        let manifest_path = self
+            .config
+            .spool_dir
+            .join("manifests")
+            .join(short_hash_16(&study_uid_sha256))
+            .join("manifest.json");
+        let manifest_path_clone = manifest_path.clone();
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+        tokio::task::spawn_blocking(move || {
+            write_atomic_file_sync(&manifest_path_clone, &manifest_bytes)
+        })
+        .await??;
+
+        let canonical_manifest = fs::canonicalize(&manifest_path).unwrap_or_else(|_| manifest_path.clone());
+        let manifest_claim_uri = format!("file://{}", canonical_manifest.display());
+
+        let assembled_entry = JournalEntry::StudyAssembled {
+            study_uid,
+            study_uid_sha256: study_uid_sha256.clone(),
+            series_uid_set_hash: series_uid_set_hash.clone(),
+            receive_count,
+            ts_micros: assembled_at_micros,
+        };
+        {
+            let _j_guard = self.journal_lock.lock().await;
+            let journal_path = self.config.spool_dir.join("journal.ndjson");
+            tokio::task::spawn_blocking(move || {
+                append_journal_entry_sync(&journal_path, &assembled_entry)
+            })
+            .await??;
+        }
+
+        {
+            let mut st = self.state.lock().await;
+            st.assembled_history.insert(
+                study_uid_sha256.clone(),
+                ResendHistory {
+                    series_uid_set_hash: series_uid_set_hash.clone(),
+                    receive_count,
+                },
+            );
+        }
+
+        if !ingest_mode.stages_part10() {
+            let inflight_dir = self
+                .config
+                .spool_dir
+                .join("inflight")
+                .join(short_hash_16(&study_uid_sha256));
+            let _ = tokio::fs::remove_dir_all(inflight_dir).await;
+        }
+
+        if let Some(m) = &self.metrics {
+            m.record_study_complete_duration(started.elapsed());
+        }
+
+        let summary = AssembledStudySummary {
+            study_uid_sha256,
+            series_uid_set_hash,
+            manifest_path,
+            manifest_claim_uri,
+            ingest_mode,
+            sop_count,
+            series_count: manifest.series.len(),
+            modalities: modalities_vec,
+            calling_aes: calling_aes_vec,
+            called_aes: called_aes_vec,
+            receive_count,
+            is_duplicate_resend,
+            lance_series_ingested,
+            lance_frames_ingested,
+            assembled_at_micros,
+        };
+
+        if let Some(webhooks) = &self.webhooks {
+            // Zero-PHI payload: never include raw DICOM UIDs, PatientID, dates, or free-text descriptions.
+            webhooks.dispatch_event(
+                "study.assembled",
+                serde_json::json!({
+                    "study_uid_sha256": summary.study_uid_sha256,
+                    "series_uid_set_hash": summary.series_uid_set_hash,
+                    "manifest_claim_uri": summary.manifest_claim_uri,
+                    "ingest_mode": summary.ingest_mode.as_str(),
+                    "sop_count": summary.sop_count,
+                    "series_count": summary.series_count,
+                    "modalities": summary.modalities,
+                    "calling_aes": summary.calling_aes,
+                    "called_aes": summary.called_aes,
+                    "receive_count": summary.receive_count,
+                    "is_duplicate_resend": summary.is_duplicate_resend,
+                    "lance_series_ingested": summary.lance_series_ingested,
+                    "lance_frames_ingested": summary.lance_frames_ingested,
+                    "assembled_at_micros": summary.assembled_at_micros,
+                }),
+            );
+        }
+
+        Ok(summary)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dicom_core::{DataElement, PrimitiveValue, VR};
+    use dicom_object::InMemDicomObject;
+
+    fn make_part10(study_uid: &str, series_uid: &str, sop_uid: &str, rows: u16, with_pixels: bool) -> Bytes {
+        let mut obj = InMemDicomObject::new_empty();
+        obj.put(DataElement::new(
+            tags::SOP_CLASS_UID,
+            VR::UI,
+            PrimitiveValue::from("1.2.840.10008.5.1.4.1.1.2"),
+        ));
+        obj.put(DataElement::new(
+            tags::SOP_INSTANCE_UID,
+            VR::UI,
+            PrimitiveValue::from(sop_uid),
+        ));
+        obj.put(DataElement::new(
+            tags::STUDY_INSTANCE_UID,
+            VR::UI,
+            PrimitiveValue::from(study_uid),
+        ));
+        obj.put(DataElement::new(
+            tags::SERIES_INSTANCE_UID,
+            VR::UI,
+            PrimitiveValue::from(series_uid),
+        ));
+        obj.put(DataElement::new(
+            tags::MODALITY,
+            VR::CS,
+            PrimitiveValue::from("CT"),
+        ));
+        obj.put(DataElement::new(
+            tags::SERIES_DESCRIPTION,
+            VR::LO,
+            PrimitiveValue::from("CHEST PE SENSITIVE"),
+        ));
+        obj.put(DataElement::new(
+            tags::PATIENT_ID,
+            VR::LO,
+            PrimitiveValue::from("PHI-PAT-999"),
+        ));
+        obj.put(DataElement::new(
+            tags::DEVICE_SERIAL_NUMBER,
+            VR::LO,
+            PrimitiveValue::from("SN-4242"),
+        ));
+        obj.put(DataElement::new(
+            tags::ROWS,
+            VR::US,
+            PrimitiveValue::from(rows),
+        ));
+        obj.put(DataElement::new(
+            tags::COLUMNS,
+            VR::US,
+            PrimitiveValue::from(rows),
+        ));
+        obj.put(DataElement::new(
+            tags::BITS_ALLOCATED,
+            VR::US,
+            PrimitiveValue::from(16u16),
+        ));
+        obj.put(DataElement::new(
+            tags::BITS_STORED,
+            VR::US,
+            PrimitiveValue::from(12u16),
+        ));
+        obj.put(DataElement::new(
+            tags::HIGH_BIT,
+            VR::US,
+            PrimitiveValue::from(11u16),
+        ));
+        obj.put(DataElement::new(
+            tags::PIXEL_REPRESENTATION,
+            VR::US,
+            PrimitiveValue::from(1u16),
+        ));
+        obj.put(DataElement::new(
+            tags::SAMPLES_PER_PIXEL,
+            VR::US,
+            PrimitiveValue::from(1u16),
+        ));
+        obj.put(DataElement::new(
+            tags::PHOTOMETRIC_INTERPRETATION,
+            VR::CS,
+            PrimitiveValue::from("MONOCHROME2"),
+        ));
+        if with_pixels {
+            let npx = (rows as usize) * (rows as usize) * 2;
+            obj.put(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OW,
+                PrimitiveValue::U8(vec![0u8; npx].into()),
+            ));
+        }
+
+        let file_obj = obj
+            .with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                    .media_storage_sop_class_uid("1.2.840.10008.5.1.4.1.1.2")
+                    .media_storage_sop_instance_uid(sop_uid),
+            )
+            .expect("part10 meta");
+        let mut out = Vec::new();
+        file_obj.write_all(&mut out).expect("write part10");
+        Bytes::from(out)
+    }
+
+    #[test]
+    fn ingest_mode_parsing_and_result_sop_classification() {
+        assert_eq!(IngestMode::parse("lance").unwrap(), IngestMode::Lance);
+        assert_eq!(
+            IngestMode::parse("header-only").unwrap(),
+            IngestMode::HeaderOnly
+        );
+        assert_eq!(
+            IngestMode::parse("HEADER_ONLY").unwrap(),
+            IngestMode::HeaderOnly
+        );
+        assert_eq!(IngestMode::parse("staging").unwrap(), IngestMode::Staging);
+        assert_eq!(IngestMode::parse("both").unwrap(), IngestMode::Both);
+        assert!(IngestMode::parse("unknown").is_err());
+
+        assert!(is_non_pixel_result_sop_class("1.2.840.10008.5.1.4.1.1.88.11")); // Basic Text SR
+        assert!(is_non_pixel_result_sop_class("1.2.840.10008.5.1.4.1.1.88.33")); // Comprehensive SR
+        assert!(is_non_pixel_result_sop_class("1.2.840.10008.5.1.4.1.1.66.4")); // Segmentation
+        assert!(is_non_pixel_result_sop_class("1.2.840.10008.5.1.4.1.1.11.1")); // GSPS
+        assert!(!is_non_pixel_result_sop_class("1.2.840.10008.5.1.4.1.1.2")); // CT
+    }
+
+    #[tokio::test]
+    async fn wal_crash_recovery_replays_pending_study_and_writes_manifest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = SpoolConfig {
+            spool_dir: dir.path().to_path_buf(),
+            ingest_mode: IngestMode::Staging,
+            grace_ms: 5_000,
+            idle_debounce_ms: 10_000,
+            max_study_wait_ms: 60_000,
+            scan_interval_ms: 50,
+            deid: None,
+        };
+
+        // First spooler accepts a SOP and simulates hard crash before flushing.
+        let spooler1 = StudySpooler::open(cfg.clone(), None, None, None).expect("open 1");
+        let p10 = make_part10("1.2.3.100", "1.2.3.100.1", "1.2.3.100.1.1", 4, true);
+        let outcome = spooler1
+            .accept_sop(SopEnvelope {
+                sop_class_uid: "1.2.840.10008.5.1.4.1.1.2".to_string(),
+                sop_instance_uid: "1.2.3.100.1.1".to_string(),
+                transfer_syntax_uid: uids::EXPLICIT_VR_LITTLE_ENDIAN.to_string(),
+                study_instance_uid: None,
+                series_instance_uid: None,
+                calling_ae: Some("CT_01".to_string()),
+                called_ae: Some("TOMO".to_string()),
+                association_id: Some(7),
+                payload: SpoolPayload::Part10Bytes(p10),
+            })
+            .await
+            .expect("accept sop");
+        assert!(outcome.staged_path.exists());
+        assert_eq!(spooler1.active_study_count().await, 1);
+        drop(spooler1);
+
+        // Append a simulated truncated WAL tail line from a partial power-loss write.
+        {
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(dir.path().join("journal.ndjson"))
+                .expect("open journal");
+            writeln!(f, "{{\"kind\":\"sop_received\",\"truncated").expect("write tail");
+        }
+
+        // Recovery instance reloads pending study and flushes manifest cleanly.
+        let spooler2 = StudySpooler::open(cfg, None, None, None).expect("open 2");
+        assert_eq!(spooler2.active_study_count().await, 1);
+        let assembled = spooler2.flush_all().await.expect("flush all");
+        assert_eq!(assembled.len(), 1);
+        assert_eq!(assembled[0].sop_count, 1);
+        assert_eq!(assembled[0].series_count, 1);
+        assert_eq!(assembled[0].receive_count, 1);
+        assert!(!assembled[0].is_duplicate_resend);
+        assert!(assembled[0].manifest_path.exists());
+        spooler2.shutdown().await.expect("shutdown 2");
+    }
+
+    #[tokio::test]
+    async fn header_only_strips_pixels_and_resend_dedup_increments_count() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lance_dir = dir.path().join("lance");
+        let store = Arc::new(DicomLanceStore::new(&lance_dir));
+        let metrics = Arc::new(AppMetrics::new());
+        let webhooks = Arc::new(WebhookDispatcher::new(vec![], Arc::clone(&metrics)));
+
+        let cfg = SpoolConfig {
+            spool_dir: dir.path().join("spool"),
+            ingest_mode: IngestMode::HeaderOnly,
+            grace_ms: 20,
+            idle_debounce_ms: 5_000,
+            max_study_wait_ms: 60_000,
+            scan_interval_ms: 20,
+            deid: None,
+        };
+        let spooler =
+            StudySpooler::open(cfg, Some(Arc::clone(&store)), Some(Arc::clone(&webhooks)), Some(Arc::clone(&metrics)))
+                .expect("open spooler");
+
+        let p10 = make_part10("1.2.3.200", "1.2.3.200.1", "1.2.3.200.1.1", 8, true);
+        spooler
+            .accept_sop(SopEnvelope {
+                sop_class_uid: "1.2.840.10008.5.1.4.1.1.2".to_string(),
+                sop_instance_uid: "1.2.3.200.1.1".to_string(),
+                transfer_syntax_uid: uids::EXPLICIT_VR_LITTLE_ENDIAN.to_string(),
+                study_instance_uid: None,
+                series_instance_uid: None,
+                calling_ae: Some("SCANNER_A".to_string()),
+                called_ae: Some("TOMO".to_string()),
+                association_id: Some(1),
+                payload: SpoolPayload::Part10Bytes(p10.clone()),
+            })
+            .await
+            .expect("accept 1");
+        spooler.notify_association_released(1).await;
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(spooler.active_study_count().await, 0);
+
+        // Second identical study resend detects duplicate (study_uid, series_uid_set_hash)
+        spooler
+            .accept_sop(SopEnvelope {
+                sop_class_uid: "1.2.840.10008.5.1.4.1.1.2".to_string(),
+                sop_instance_uid: "1.2.3.200.1.1".to_string(),
+                transfer_syntax_uid: uids::EXPLICIT_VR_LITTLE_ENDIAN.to_string(),
+                study_instance_uid: None,
+                series_instance_uid: None,
+                calling_ae: Some("SCANNER_A".to_string()),
+                called_ae: Some("TOMO".to_string()),
+                association_id: Some(2),
+                payload: SpoolPayload::Part10Bytes(p10),
+            })
+            .await
+            .expect("accept 2");
+        let second = spooler.flush_all().await.expect("flush 2");
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].receive_count, 2);
+        assert!(second[0].is_duplicate_resend);
+        assert_eq!(second[0].lance_series_ingested, 0);
+        assert_eq!(second[0].lance_frames_ingested, 0);
+
+        let prom = metrics.render_prometheus(None);
+        assert!(prom.contains("dicom_lance_study_complete_duration_seconds_count 2"));
+        assert!(prom.contains("dicom_lance_spool_studies_active 0"));
+
+        spooler.shutdown().await.expect("shutdown");
+    }
+}

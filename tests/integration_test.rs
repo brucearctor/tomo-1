@@ -10501,3 +10501,588 @@ async fn m01_legacy_v017_series_upgrade_read_and_ingest() {
     assert_eq!(series_qido["00181210"]["Value"][0], "BONE");
     assert_eq!(series_qido["00180050"]["Value"][0], "0.625");
 }
+
+#[tokio::test]
+async fn m02_dimse_calling_ae_allowlist_rejects_unknown_and_accepts_allowed() {
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(DicomLanceStore::new(tmp.path()));
+    let metrics = Arc::new(AppMetrics::new());
+    let audit = Arc::new(dicom_lance::audit::AuditSink::noop());
+    let (_shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let allowed = std::collections::BTreeSet::from(["CT_SCANNER".to_string()]);
+    let cfg = DimseConfig {
+        ae_title: "GATEWAY_SCP".to_string(),
+        strict_ae_title: true,
+        allowed_calling_aes: Some(allowed),
+        ..DimseConfig::default()
+    };
+    let scp_task = tokio::spawn(serve_dimse_scp_with_audit_and_shutdown(
+        listener,
+        Arc::clone(&store),
+        cfg,
+        Arc::clone(&metrics),
+        audit,
+        shut_rx,
+    ));
+
+    let rejected = send_c_echo(addr, "ROGUE_AE", "GATEWAY_SCP").await;
+    assert!(
+        matches!(
+            rejected,
+            Err(DimseError::Rejected {
+                result: 1,
+                diag_source: 1,
+                reason: 3
+            })
+        ),
+        "expected calling AE rejection (1, 1, 3), got {rejected:?}"
+    );
+
+    let ok_status = send_c_echo(addr, "CT_SCANNER", "GATEWAY_SCP")
+        .await
+        .expect("allowlisted calling AE should succeed");
+    assert_eq!(ok_status, 0);
+
+    let prom = metrics.render_prometheus(None);
+    assert!(prom.contains("dicom_lance_dimse_associations_total{outcome=\"rejected\"} 1"));
+    assert!(prom.contains("dicom_lance_dimse_associations_total{outcome=\"accepted\"} 1"));
+
+    scp_task.abort();
+}
+
+fn build_m02_ct_slice_part10(
+    study_uid: &str,
+    series_uid: &str,
+    sop_uid: &str,
+    instance_num: i32,
+    ts_uid: &str,
+) -> Vec<u8> {
+    let mut obj = InMemDicomObject::new_empty();
+    obj.put_element(DataElement::new(
+        tags::SOP_CLASS_UID,
+        VR::UI,
+        PrimitiveValue::from(uids::CT_IMAGE_STORAGE),
+    ));
+    obj.put_element(DataElement::new(
+        tags::SOP_INSTANCE_UID,
+        VR::UI,
+        PrimitiveValue::from(sop_uid),
+    ));
+    obj.put_element(DataElement::new(
+        tags::STUDY_INSTANCE_UID,
+        VR::UI,
+        PrimitiveValue::from(study_uid),
+    ));
+    obj.put_element(DataElement::new(
+        tags::SERIES_INSTANCE_UID,
+        VR::UI,
+        PrimitiveValue::from(series_uid),
+    ));
+    obj.put_element(DataElement::new(
+        tags::PATIENT_ID,
+        VR::LO,
+        PrimitiveValue::from("PHI-PATIENT-001"),
+    ));
+    obj.put_element(DataElement::new(
+        tags::PATIENT_NAME,
+        VR::PN,
+        PrimitiveValue::from("Secret^Patient"),
+    ));
+    obj.put_element(DataElement::new(
+        tags::MODALITY,
+        VR::CS,
+        PrimitiveValue::from("CT"),
+    ));
+    obj.put_element(DataElement::new(
+        tags::SERIES_DESCRIPTION,
+        VR::LO,
+        PrimitiveValue::from("CHEST PE SECRET"),
+    ));
+    obj.put_element(DataElement::new(
+        tags::MANUFACTURER,
+        VR::LO,
+        PrimitiveValue::from("Philips"),
+    ));
+    obj.put_element(DataElement::new(
+        tags::DEVICE_SERIAL_NUMBER,
+        VR::LO,
+        PrimitiveValue::from("DEV-SN-987"),
+    ));
+    obj.put_element(DataElement::new(
+        tags::PROTOCOL_NAME,
+        VR::LO,
+        PrimitiveValue::from("PE_PROTOCOL"),
+    ));
+    obj.put_element(DataElement::new(
+        tags::SLICE_THICKNESS,
+        VR::DS,
+        PrimitiveValue::from("1.5"),
+    ));
+    obj.put_element(DataElement::new(
+        tags::CTD_IVOL,
+        VR::FD,
+        PrimitiveValue::from(28.4_f64),
+    ));
+    obj.put_element(DataElement::new(
+        tags::INSTANCE_NUMBER,
+        VR::IS,
+        PrimitiveValue::from(instance_num.to_string()),
+    ));
+    obj.put_element(DataElement::new(
+        tags::SERIES_NUMBER,
+        VR::IS,
+        PrimitiveValue::from("1"),
+    ));
+    obj.put_element(DataElement::new(
+        tags::ROWS,
+        VR::US,
+        PrimitiveValue::from(8u16),
+    ));
+    obj.put_element(DataElement::new(
+        tags::COLUMNS,
+        VR::US,
+        PrimitiveValue::from(8u16),
+    ));
+    obj.put_element(DataElement::new(
+        tags::SAMPLES_PER_PIXEL,
+        VR::US,
+        PrimitiveValue::from(1u16),
+    ));
+    obj.put_element(DataElement::new(
+        tags::PHOTOMETRIC_INTERPRETATION,
+        VR::CS,
+        PrimitiveValue::from("MONOCHROME2"),
+    ));
+    obj.put_element(DataElement::new(
+        tags::BITS_ALLOCATED,
+        VR::US,
+        PrimitiveValue::from(16u16),
+    ));
+    obj.put_element(DataElement::new(
+        tags::BITS_STORED,
+        VR::US,
+        PrimitiveValue::from(12u16),
+    ));
+    obj.put_element(DataElement::new(
+        tags::HIGH_BIT,
+        VR::US,
+        PrimitiveValue::from(11u16),
+    ));
+    obj.put_element(DataElement::new(
+        tags::PIXEL_REPRESENTATION,
+        VR::US,
+        PrimitiveValue::from(0u16),
+    ));
+    let mut pixels = vec![0u8; 8 * 8 * 2];
+    for (idx, chunk) in pixels.chunks_exact_mut(2).enumerate() {
+        let val = ((idx as u16) + (instance_num as u16) * 5).to_le_bytes();
+        chunk.copy_from_slice(&val);
+    }
+    obj.put_element(DataElement::new(
+        tags::PIXEL_DATA,
+        VR::OW,
+        PrimitiveValue::U8(pixels.into()),
+    ));
+
+    let file_obj = obj
+        .with_meta(
+            FileMetaTableBuilder::new()
+                .transfer_syntax(ts_uid)
+                .media_storage_sop_class_uid(uids::CT_IMAGE_STORAGE)
+                .media_storage_sop_instance_uid(sop_uid),
+        )
+        .unwrap();
+    let mut out = Vec::new();
+    file_obj.write_all(&mut out).unwrap();
+    out
+}
+
+#[tokio::test]
+async fn m02_spool_20_slice_ct_single_lance_commit_resend_dedup_and_zero_phi_webhook() {
+    #[derive(Clone)]
+    struct HookRecv {
+        events: Arc<tokio::sync::Mutex<Vec<(String, serde_json::Value)>>>,
+    }
+
+    async fn hook_handler(
+        axum::extract::State(state): axum::extract::State<HookRecv>,
+        headers: axum::http::HeaderMap,
+        body: axum::body::Bytes,
+    ) -> StatusCode {
+        let ev = headers
+            .get("x-tomo-event")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        state.events.lock().await.push((ev, json));
+        StatusCode::OK
+    }
+
+    let hook_state = HookRecv {
+        events: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+    };
+    let hook_router = Router::new()
+        .route("/hook", post(hook_handler))
+        .with_state(hook_state.clone());
+    let hook_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hook_addr = hook_listener.local_addr().unwrap();
+    let hook_task = tokio::spawn(async move {
+        let _ = axum::serve(hook_listener, hook_router).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let lance_dir = tmp.path().join("lance");
+    let spool_dir = tmp.path().join("spool");
+    let store = Arc::new(DicomLanceStore::new(&lance_dir));
+    let metrics = Arc::new(AppMetrics::new());
+    let audit = Arc::new(dicom_lance::audit::AuditSink::noop());
+    let webhooks = Arc::new(dicom_lance::webhooks::WebhookDispatcher::new(
+        vec![dicom_lance::webhooks::WebhookTargetConfig {
+            id: "wh-spool".to_string(),
+            url: format!("http://{hook_addr}/hook"),
+            secret: Some("spool-hmac".to_string()),
+            events: vec!["study.assembled".to_string()],
+            max_retries: 2,
+            timeout_ms: 2000,
+        }],
+        Arc::clone(&metrics),
+    ));
+
+    let spooler = dicom_lance::spool::StudySpooler::open(
+        dicom_lance::spool::SpoolConfig {
+            spool_dir: spool_dir.clone(),
+            ingest_mode: dicom_lance::spool::IngestMode::Both,
+            grace_ms: 40,
+            idle_debounce_ms: 5_000,
+            max_study_wait_ms: 60_000,
+            scan_interval_ms: 20,
+            deid: None,
+        },
+        Some(Arc::clone(&store)),
+        Some(Arc::clone(&webhooks)),
+        Some(Arc::clone(&metrics)),
+    )
+    .unwrap();
+
+    let (_shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+    let scp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let scp_addr = scp_listener.local_addr().unwrap();
+    let cfg = DimseConfig {
+        ae_title: "GATEWAY_SCP".to_string(),
+        strict_ae_title: false,
+        webhooks: Some(Arc::clone(&webhooks)),
+        ingest_mode: dicom_lance::spool::IngestMode::Both,
+        spooler: Some(Arc::clone(&spooler)),
+        ..DimseConfig::default()
+    };
+    let scp_task = tokio::spawn(serve_dimse_scp_with_audit_and_shutdown(
+        scp_listener,
+        Arc::clone(&store),
+        cfg,
+        Arc::clone(&metrics),
+        audit,
+        shut_rx,
+    ));
+
+    let study_uid = "1.2.840.9999.20";
+    let series_uid = "1.2.840.9999.20.1";
+    let slices: Vec<Vec<u8>> = (1..=20)
+        .map(|i| {
+            build_m02_ct_slice_part10(
+                study_uid,
+                series_uid,
+                &format!("1.2.840.9999.20.1.{i}"),
+                i,
+                TS_EXPLICIT_VR_LE,
+            )
+        })
+        .collect();
+    let slice_refs: Vec<&[u8]> = slices.iter().map(Vec::as_slice).collect();
+
+    // 1. Initial 20-slice C-STORE batch -> single Lance commit + staged files + zero-PHI webhook
+    let statuses1 = send_c_store_part10_batch(scp_addr, "CT_SCANNER", "GATEWAY_SCP", &slice_refs)
+        .await
+        .unwrap();
+    assert_eq!(statuses1.len(), 20);
+    assert!(statuses1.iter().all(|&s| s == 0));
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if !hook_state.events.lock().await.is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for first study.assembled webhook"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let stats1 = store.get_stats().await.unwrap();
+    assert_eq!(stats1.series_dataset.row_count, 1);
+    assert_eq!(stats1.frames_dataset.row_count, 20);
+    let version_after_first = stats1.series_dataset.version;
+    assert!(
+        version_after_first > 0 && version_after_first <= 6,
+        "expected single batched store.ingest transaction set (not 20 per-slice commits), got version {version_after_first}"
+    );
+
+    let (ev1, env1) = hook_state.events.lock().await[0].clone();
+    assert_eq!(ev1, "study.assembled");
+    assert_eq!(env1["event"], "study.assembled");
+    let body1 = &env1["data"];
+    assert_eq!(body1["sop_count"], 20);
+    assert_eq!(body1["series_count"], 1);
+    assert_eq!(body1["receive_count"], 1);
+    assert_eq!(body1["is_duplicate_resend"], false);
+    assert_eq!(body1["ingest_mode"], "both");
+    assert_eq!(body1["lance_series_ingested"], 1);
+    assert_eq!(body1["lance_frames_ingested"], 20);
+    assert!(body1["manifest_claim_uri"].as_str().unwrap().starts_with("file://"));
+
+    let raw_wh1 = serde_json::to_string(&env1).unwrap();
+    for forbidden in [
+        "PHI-PATIENT-001",
+        "Secret^Patient",
+        "1.2.840.9999.20",
+        "CHEST PE SECRET",
+        "DEV-SN-987",
+        "study_instance_uid",
+    ] {
+        assert!(
+            !raw_wh1.contains(forbidden),
+            "webhook leaked PHI/Safe-Harbor token {forbidden:?}: {raw_wh1}"
+        );
+    }
+
+    // Verify manifest.json and staged .dcm files on disk
+    let study_hash = dicom_lance::spool::sha256_hex(study_uid);
+    let manifest_path = spool_dir
+        .join("manifests")
+        .join(&study_hash[..16])
+        .join("manifest.json");
+    assert!(manifest_path.exists());
+    let manifest: dicom_lance::spool::StudyManifest =
+        serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    assert_eq!(manifest.sop_count, 20);
+    assert_eq!(manifest.series[0].staged_part10_paths.len(), 20);
+    for rel in &manifest.series[0].staged_part10_paths {
+        assert!(spool_dir.join(rel).exists(), "missing staged file {rel}");
+    }
+
+    // 2. Identical resend -> duplicate detection skips Lance commit, increments receive_count
+    let statuses2 = send_c_store_part10_batch(scp_addr, "CT_SCANNER", "GATEWAY_SCP", &slice_refs)
+        .await
+        .unwrap();
+    assert!(statuses2.iter().all(|&s| s == 0));
+
+    let deadline2 = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if hook_state.events.lock().await.len() >= 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline2,
+            "timed out waiting for second study.assembled webhook"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let stats2 = store.get_stats().await.unwrap();
+    assert_eq!(stats2.series_dataset.version, version_after_first);
+
+    let (ev2, env2) = hook_state.events.lock().await[1].clone();
+    assert_eq!(ev2, "study.assembled");
+    assert_eq!(env2["event"], "study.assembled");
+    let body2 = &env2["data"];
+    assert_eq!(body2["receive_count"], 2);
+    assert_eq!(body2["is_duplicate_resend"], true);
+    assert_eq!(body2["lance_series_ingested"], 0);
+    assert_eq!(body2["lance_frames_ingested"], 0);
+
+    let prom = metrics.render_prometheus(Some(&stats2));
+    assert!(prom.contains("dicom_lance_study_complete_duration_seconds_count 2"));
+    assert!(prom.contains("dicom_lance_spool_studies_active 0"));
+
+    scp_task.abort();
+    spooler.shutdown().await.unwrap();
+    hook_task.abort();
+}
+
+#[tokio::test]
+async fn m02_header_only_streaming_strips_ct_pixels_including_deflated_and_keeps_sr() {
+    let tmp = TempDir::new().unwrap();
+    let lance_dir = tmp.path().join("lance");
+    let spool_dir = tmp.path().join("spool");
+    let store = Arc::new(DicomLanceStore::new(&lance_dir));
+    let metrics = Arc::new(AppMetrics::new());
+    let audit = Arc::new(dicom_lance::audit::AuditSink::noop());
+
+    let spooler = dicom_lance::spool::StudySpooler::open(
+        dicom_lance::spool::SpoolConfig {
+            spool_dir,
+            ingest_mode: dicom_lance::spool::IngestMode::HeaderOnly,
+            grace_ms: 30,
+            idle_debounce_ms: 5_000,
+            max_study_wait_ms: 60_000,
+            scan_interval_ms: 20,
+            deid: None,
+        },
+        Some(Arc::clone(&store)),
+        None,
+        Some(Arc::clone(&metrics)),
+    )
+    .unwrap();
+
+    let (_shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+    let scp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let scp_addr = scp_listener.local_addr().unwrap();
+    let cfg = DimseConfig {
+        ae_title: "HDR_SCP".to_string(),
+        strict_ae_title: false,
+        ingest_mode: dicom_lance::spool::IngestMode::HeaderOnly,
+        spooler: Some(Arc::clone(&spooler)),
+        ..DimseConfig::default()
+    };
+    let scp_task = tokio::spawn(serve_dimse_scp_with_audit_and_shutdown(
+        scp_listener,
+        Arc::clone(&store),
+        cfg,
+        Arc::clone(&metrics),
+        audit,
+        shut_rx,
+    ));
+
+    let study_uid = "1.2.840.9999.30";
+    let ct_series_uid = "1.2.840.9999.30.1";
+    let sr_series_uid = "1.2.840.9999.30.2";
+
+    let deflated_ct = build_m02_ct_slice_part10(
+        study_uid,
+        ct_series_uid,
+        "1.2.840.9999.30.1.1",
+        1,
+        TS_DEFLATED_EXPLICIT_VR_LE,
+    );
+
+    // Build an SR pointing to the CT series via (0008,1115) ReferencedSeriesSequence
+    let mut sr_obj = InMemDicomObject::new_empty();
+    sr_obj.put_element(DataElement::new(
+        tags::SOP_CLASS_UID,
+        VR::UI,
+        PrimitiveValue::from("1.2.840.10008.5.1.4.1.1.88.33"),
+    ));
+    sr_obj.put_element(DataElement::new(
+        tags::SOP_INSTANCE_UID,
+        VR::UI,
+        PrimitiveValue::from("1.2.840.9999.30.2.1"),
+    ));
+    sr_obj.put_element(DataElement::new(
+        tags::STUDY_INSTANCE_UID,
+        VR::UI,
+        PrimitiveValue::from(study_uid),
+    ));
+    sr_obj.put_element(DataElement::new(
+        tags::SERIES_INSTANCE_UID,
+        VR::UI,
+        PrimitiveValue::from(sr_series_uid),
+    ));
+    sr_obj.put_element(DataElement::new(
+        tags::MODALITY,
+        VR::CS,
+        PrimitiveValue::from("SR"),
+    ));
+    sr_obj.put_element(DataElement::new(
+        tags::SERIES_DESCRIPTION,
+        VR::LO,
+        PrimitiveValue::from("AI Finding Report"),
+    ));
+    let mut text_item = InMemDicomObject::new_empty();
+    text_item.put_element(DataElement::new(
+        tags::VALUE_TYPE,
+        VR::CS,
+        PrimitiveValue::from("TEXT"),
+    ));
+    text_item.put_element(DataElement::new(
+        tags::TEXT_VALUE,
+        VR::UT,
+        PrimitiveValue::from("Acute PE detected in RLL"),
+    ));
+    sr_obj.put_element(DataElement::new(
+        tags::CONTENT_SEQUENCE,
+        VR::SQ,
+        DataSetSequence::from(vec![text_item]),
+    ));
+    let mut ref_item = InMemDicomObject::new_empty();
+    ref_item.put_element(DataElement::new(
+        tags::SERIES_INSTANCE_UID,
+        VR::UI,
+        PrimitiveValue::from(ct_series_uid),
+    ));
+    sr_obj.put_element(DataElement::new(
+        tags::REFERENCED_SERIES_SEQUENCE,
+        VR::SQ,
+        DataSetSequence::from(vec![ref_item]),
+    ));
+    let sr_file = sr_obj
+        .with_meta(
+            FileMetaTableBuilder::new()
+                .transfer_syntax(TS_EXPLICIT_VR_LE)
+                .media_storage_sop_class_uid("1.2.840.10008.5.1.4.1.1.88.33")
+                .media_storage_sop_instance_uid("1.2.840.9999.30.2.1"),
+        )
+        .unwrap();
+    let mut sr_bytes = Vec::new();
+    sr_file.write_all(&mut sr_bytes).unwrap();
+
+    let batch = [deflated_ct.as_slice(), sr_bytes.as_slice()];
+    let statuses = send_c_store_part10_batch(scp_addr, "CT_SCANNER", "HDR_SCP", &batch)
+        .await
+        .unwrap();
+    assert_eq!(statuses, vec![0, 0]);
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if store
+            .get_series_summary(study_uid, ct_series_uid)
+            .await
+            .unwrap()
+            .is_some()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for header_only study commit"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let ct_summary = store
+        .get_series_summary(study_uid, ct_series_uid)
+        .await
+        .unwrap()
+        .expect("CT header-only series stored");
+    assert_eq!(ct_summary.frame_count, 0);
+    assert_eq!(ct_summary.instance_count, 1);
+    assert_eq!(ct_summary.manufacturer.as_deref(), Some("Philips"));
+    assert_eq!(ct_summary.protocol_name.as_deref(), Some("PE_PROTOCOL"));
+    assert_eq!(ct_summary.slice_thickness_mm, Some(1.5));
+    assert_eq!(ct_summary.ctdi_vol, Some(28.4));
+
+    let sr_summary = store
+        .get_series_summary(study_uid, sr_series_uid)
+        .await
+        .unwrap()
+        .expect("SR series stored");
+    assert!(sr_summary.sr_text.contains("Acute PE detected in RLL"));
+    assert_eq!(sr_summary.referenced_series_uids, vec![ct_series_uid]);
+
+    scp_task.abort();
+    spooler.shutdown().await.unwrap();
+}

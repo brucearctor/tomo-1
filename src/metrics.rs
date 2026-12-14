@@ -284,6 +284,8 @@ pub struct AppMetrics {
     sse_events_sent_total: AtomicU64,
     inference_runs_total: RwLock<BTreeMap<(String, &'static str), u64>>,
     gsps_created_total: AtomicU64,
+    study_complete_duration: LatencyHistogram,
+    spool_studies_active: AtomicI64,
 }
 
 impl Default for AppMetrics {
@@ -333,6 +335,8 @@ impl AppMetrics {
             sse_events_sent_total: AtomicU64::new(0),
             inference_runs_total: RwLock::new(BTreeMap::new()),
             gsps_created_total: AtomicU64::new(0),
+            study_complete_duration: LatencyHistogram::default(),
+            spool_studies_active: AtomicI64::new(0),
         }
     }
 
@@ -498,6 +502,15 @@ impl AppMetrics {
 
     pub fn record_gsps_created(&self) {
         self.gsps_created_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_study_complete_duration(&self, duration: Duration) {
+        self.study_complete_duration.observe_duration(duration);
+    }
+
+    pub fn set_spool_studies_active(&self, active: usize) {
+        self.spool_studies_active
+            .store(active as i64, Ordering::Relaxed);
     }
 
     /// Renders all counters, gauges, and latency histograms in Prometheus text exposition format (`0.0.4`).
@@ -911,6 +924,46 @@ impl AppMetrics {
             out,
             "dicom_lance_gsps_created_total {}",
             self.gsps_created_total.load(Ordering::Relaxed)
+        );
+
+        let (sc_buckets, sc_count, sc_sum) = self.study_complete_duration.snapshot();
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_study_complete_duration_seconds End-to-end study spool assembly and commit latency histogram in seconds."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE dicom_lance_study_complete_duration_seconds histogram"
+        );
+        for (idx, bound) in LATENCY_BUCKETS_SECS.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "dicom_lance_study_complete_duration_seconds_bucket{{le=\"{bound}\"}} {}",
+                sc_buckets[idx]
+            );
+        }
+        let _ = writeln!(
+            out,
+            "dicom_lance_study_complete_duration_seconds_bucket{{le=\"+Inf\"}} {sc_count}"
+        );
+        let _ = writeln!(
+            out,
+            "dicom_lance_study_complete_duration_seconds_sum {sc_sum:.6}"
+        );
+        let _ = writeln!(
+            out,
+            "dicom_lance_study_complete_duration_seconds_count {sc_count}"
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_spool_studies_active Pending studies currently accumulating in the WAL spooler."
+        );
+        let _ = writeln!(out, "# TYPE dicom_lance_spool_studies_active gauge");
+        let _ = writeln!(
+            out,
+            "dicom_lance_spool_studies_active {}",
+            self.spool_studies_active.load(Ordering::Relaxed).max(0)
         );
 
         if let Some(st) = stats {
