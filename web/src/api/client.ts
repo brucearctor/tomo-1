@@ -383,8 +383,81 @@ export class ApiForbiddenError extends Error {
   }
 }
 
-// Strictly in-memory bearer token (Zero Browser Storage: never persisted to localStorage/sessionStorage)
+export type ApiFetchImpl = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+
+export interface ApiClientConfig {
+  fetchImpl?: ApiFetchImpl | null;
+  baseUrl?: string | null;
+  getHeaders?: (() => Record<string, string> | Promise<Record<string, string>>) | null;
+  withCredentials?: boolean;
+}
+
+// Strictly in-memory bearer token and runtime client overrides (Zero Browser Storage: never persisted)
 let inMemoryAuthToken: string | null = null;
+let configuredFetchImpl: ApiFetchImpl | null = null;
+let configuredBaseUrl = '';
+let configuredGetHeaders:
+  | (() => Record<string, string> | Promise<Record<string, string>>)
+  | null = null;
+let configuredWithCredentials = false;
+
+export function configureApiClient(config: ApiClientConfig): void {
+  if ('fetchImpl' in config) {
+    configuredFetchImpl = config.fetchImpl ?? null;
+  }
+  if ('baseUrl' in config) {
+    configuredBaseUrl = config.baseUrl?.trim().replace(/\/+$/, '') ?? '';
+  }
+  if ('getHeaders' in config) {
+    configuredGetHeaders = config.getHeaders ?? null;
+  }
+  if (typeof config.withCredentials === 'boolean') {
+    configuredWithCredentials = config.withCredentials;
+  }
+}
+
+export function resetApiClientConfig(): void {
+  configuredFetchImpl = null;
+  configuredBaseUrl = '';
+  configuredGetHeaders = null;
+  configuredWithCredentials = false;
+}
+
+export function getApiBaseUrl(): string {
+  return configuredBaseUrl;
+}
+
+export function getCornerstoneWithCredentials(): boolean {
+  return configuredWithCredentials;
+}
+
+export function resolveApiUrl(input: string): string {
+  if (/^(https?:)?\/\//i.test(input) || !configuredBaseUrl) {
+    return input;
+  }
+  const path = input.startsWith('/') ? input : `/${input}`;
+  return `${configuredBaseUrl}${path}`;
+}
+
+export function resolveApiOrigin(origin: string): string {
+  const cleanOrigin = origin.trim().replace(/\/+$/, '');
+  if (!configuredBaseUrl) {
+    return cleanOrigin;
+  }
+  if (/^https?:\/\//i.test(configuredBaseUrl)) {
+    return configuredBaseUrl;
+  }
+  if (configuredBaseUrl.startsWith('//')) {
+    try {
+      const parsed = new URL(cleanOrigin);
+      return `${parsed.protocol}${configuredBaseUrl}`;
+    } catch {
+      return configuredBaseUrl;
+    }
+  }
+  const suffix = configuredBaseUrl.startsWith('/') ? configuredBaseUrl : `/${configuredBaseUrl}`;
+  return `${cleanOrigin}${suffix}`;
+}
 
 export function setAuthToken(token: string | null): void {
   const trimmed = token?.trim() ?? '';
@@ -399,13 +472,27 @@ export function getAuthHeaders(): Record<string, string> {
   return inMemoryAuthToken ? { Authorization: `Bearer ${inMemoryAuthToken}` } : {};
 }
 
+export async function getCornerstoneBeforeSendHeaders(): Promise<Record<string, string>> {
+  const dynamicHeaders = configuredGetHeaders ? await configuredGetHeaders() : {};
+  return {
+    ...dynamicHeaders,
+    ...getAuthHeaders(),
+  };
+}
+
 export async function apiFetch(input: string, init: RequestInit = {}): Promise<Response> {
   const headers = new Headers(init.headers);
+  const dynamicHeaders = configuredGetHeaders ? await configuredGetHeaders() : {};
+  for (const [k, v] of Object.entries(dynamicHeaders)) {
+    headers.set(k, v);
+  }
   const auth = getAuthHeaders();
   for (const [k, v] of Object.entries(auth)) {
     headers.set(k, v);
   }
-  const res = await fetch(input, { ...init, headers });
+  const resolvedInput = resolveApiUrl(input);
+  const fetchFn = configuredFetchImpl ?? fetch;
+  const res = await fetchFn(resolvedInput, { ...init, headers });
   if (res.status === 401) {
     throw new ApiUnauthorizedError();
   }

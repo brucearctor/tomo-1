@@ -22,6 +22,7 @@ import {
   ZoomTool,
 } from '@cornerstonejs/tools';
 import {
+  apiFetch,
   buildWadoRsSeriesMetadataUrl,
   buildWadoUriInstanceUrl,
   computeVoiRange,
@@ -35,7 +36,6 @@ import {
   fetchSeriesSegmentations,
   fetchSimilarFrames,
   type FrameDescriptor,
-  getAuthHeaders,
   getPresetsForModality,
   type GspsSummary,
   type GspsTextAnnotation,
@@ -1093,9 +1093,8 @@ export function DicomWorkspace({
         let mask = segMaskCacheRef.current.get(cacheKey);
         if (!mask) {
           const url = `/dicomweb/studies/${series.study_instance_uid}/series/${layer.seg.seg_series_instance_uid}/instances/${layer.seg.seg_sop_instance_uid}/frames/${layer.mapping.seg_frame_number}`;
-          const res = await fetch(url, {
+          const res = await apiFetch(url, {
             headers: {
-              ...getAuthHeaders(),
               Accept:
                 'multipart/related; type="application/octet-stream"; transfer-syntax=1.2.840.10008.1.2.1',
             },
@@ -1172,9 +1171,8 @@ export function DicomWorkspace({
           const cacheKey = `${seg.seg_series_instance_uid}:${seg.seg_sop_instance_uid}:${mapping.seg_frame_number}`;
           if (!segMaskCacheRef.current.has(cacheKey)) {
             const url = `/dicomweb/studies/${series.study_instance_uid}/series/${seg.seg_series_instance_uid}/instances/${seg.seg_sop_instance_uid}/frames/${mapping.seg_frame_number}`;
-            const res = await fetch(url, {
+            const res = await apiFetch(url, {
               headers: {
-                ...getAuthHeaders(),
                 Accept:
                   'multipart/related; type="application/octet-stream"; transfer-syntax=1.2.840.10008.1.2.1',
               },

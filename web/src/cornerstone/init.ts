@@ -19,7 +19,12 @@ import {
   WindowLevelTool,
   ZoomTool,
 } from '@cornerstonejs/tools';
-import { type FrameDescriptor, getAuthHeaders } from '../api/client';
+import {
+  type FrameDescriptor,
+  getCornerstoneBeforeSendHeaders,
+  getCornerstoneWithCredentials,
+  resolveApiOrigin,
+} from '../api/client';
 import { mapSeriesFramesToMetadata } from './seriesMapping';
 
 export type ToolMode =
@@ -40,7 +45,12 @@ export function initCornerstoneOnce(): Promise<void> {
       toolsInit();
       dicomImageLoaderInit({
         maxWebWorkers: 2,
-        beforeSend: () => getAuthHeaders(),
+        beforeSend: async (xhr) => {
+          if (getCornerstoneWithCredentials()) {
+            xhr.withCredentials = true;
+          }
+          return await getCornerstoneBeforeSendHeaders();
+        },
       });
 
       // Strictly in-memory cache (no localStorage/sessionStorage persistence)
@@ -84,7 +94,7 @@ export function prepareSeriesImageIds(
   frames: FrameDescriptor[],
 ): string[] {
   const mapped = mapSeriesFramesToMetadata(
-    origin,
+    resolveApiOrigin(origin),
     studyUid,
     seriesUid,
     metadataList,

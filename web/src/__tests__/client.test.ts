@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   apiFetch,
   ApiForbiddenError,
+  ApiUnauthorizedError,
   buildAuditLogCsv,
   buildCohortExportUrl,
   buildSearchUrl,
@@ -12,6 +13,7 @@ import {
   cancelJob,
   compactDatasets,
   computeVoiRange,
+  configureApiClient,
   createFhirTask,
   createMeasurementSrDicom,
   createMeasurementSrDirect,
@@ -35,13 +37,19 @@ import {
   fetchSeriesPresentationStates,
   fetchWebhooks,
   type FrameDescriptor,
+  getApiBaseUrl,
   getAuthHeaders,
   getAuthToken,
+  getCornerstoneBeforeSendHeaders,
+  getCornerstoneWithCredentials,
   getPresetsForModality,
   parseContentDispositionFilename,
   parseTagListInput,
   previewDeidPolicy,
   reembedDatasets,
+  resetApiClientConfig,
+  resolveApiOrigin,
+  resolveApiUrl,
   routeStudyToPacs,
   runLakehouseSql,
   runRetentionPolicy,
@@ -1903,8 +1911,64 @@ describe('DICOM Lance API helpers', () => {
     expect(analytics.years[0].label).toBe('2026');
   });
 
+  it('supports pluggable fetchImpl, baseUrl, dynamic headers, and Cornerstone origins', async () => {
+    const calls: Array<{ url: string; headers: Headers }> = [];
+    const customFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({ url: String(input), headers: new Headers(init?.headers) });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+
+    setAuthToken('mem-token-1');
+    configureApiClient({
+      fetchImpl: customFetch,
+      baseUrl: '/proxy/imaging/',
+      getHeaders: async () => ({ 'X-Tenant-Slug': 'clinic-a' }),
+      withCredentials: true,
+    });
+
+    expect(getApiBaseUrl()).toBe('/proxy/imaging');
+    expect(getCornerstoneWithCredentials()).toBe(true);
+    expect(resolveApiUrl('/api/stats')).toBe('/proxy/imaging/api/stats');
+    expect(resolveApiUrl('https://cdn.example.org/item')).toBe('https://cdn.example.org/item');
+    expect(resolveApiOrigin('https://app.example.org')).toBe('https://app.example.org/proxy/imaging');
+
+    const res = await apiFetch('/api/stats');
+    expect(res.ok).toBe(true);
+    expect(calls.length).toBe(1);
+    expect(calls[0].url).toBe('/proxy/imaging/api/stats');
+    expect(calls[0].headers.get('Authorization')).toBe('Bearer mem-token-1');
+    expect(calls[0].headers.get('X-Tenant-Slug')).toBe('clinic-a');
+
+    const csHeaders = await getCornerstoneBeforeSendHeaders();
+    expect(csHeaders).toEqual({
+      'X-Tenant-Slug': 'clinic-a',
+      Authorization: 'Bearer mem-token-1',
+    });
+
+    // Preserves 401 and 403 error mapping over custom fetchImpl
+    configureApiClient({
+      fetchImpl: async () => new Response('unauthorized', { status: 401 }),
+    });
+    await expect(apiFetch('/api/stats')).rejects.toBeInstanceOf(ApiUnauthorizedError);
+
+    configureApiClient({
+      fetchImpl: async () => new Response(JSON.stringify({ error: 'tenant denied' }), { status: 403 }),
+    });
+    await expect(apiFetch('/api/stats')).rejects.toThrow('tenant denied');
+
+    // Absolute baseUrl maps Cornerstone WADO-RS origin directly
+    configureApiClient({ baseUrl: 'https://gateway.example.org/v1/' });
+    expect(resolveApiOrigin('https://app.example.org')).toBe('https://gateway.example.org/v1');
+
+    resetApiClientConfig();
+    expect(getApiBaseUrl()).toBe('');
+    expect(getCornerstoneWithCredentials()).toBe(false);
+    expect(resolveApiOrigin('https://app.example.org/')).toBe('https://app.example.org');
+  });
+
   afterEach(() => {
     setAuthToken(null);
+    resetApiClientConfig();
     vi.unstubAllGlobals();
   });
 });
