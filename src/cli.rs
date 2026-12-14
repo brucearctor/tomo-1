@@ -1344,6 +1344,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     max_study_wait_ms: spool_max_wait_ms,
                     scan_interval_ms: 100,
                     deid: deid.enabled.then(|| deid.clone()),
+                    ..SpoolConfig::default()
                 },
                 ingest_mode.writes_lance().then(|| Arc::clone(&store_arc)),
                 Some(Arc::clone(&webhooks)),

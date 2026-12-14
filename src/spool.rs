@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Cursor, Write};
@@ -104,6 +104,8 @@ pub enum SpoolError {
     Store(#[from] StoreError),
     #[error("spool background task join error: {0}")]
     Join(#[from] tokio::task::JoinError),
+    #[error("spool backpressure: {0}")]
+    Backpressure(String),
 }
 
 impl From<dicom_object::ReadError> for SpoolError {
@@ -121,6 +123,8 @@ pub struct SpoolConfig {
     pub max_study_wait_ms: u64,
     pub scan_interval_ms: u64,
     pub deid: Option<DeidConfig>,
+    pub max_history_entries: usize,
+    pub max_inflight_bytes: usize,
 }
 
 impl Default for SpoolConfig {
@@ -133,6 +137,8 @@ impl Default for SpoolConfig {
             max_study_wait_ms: 60_000,
             scan_interval_ms: 100,
             deid: None,
+            max_history_entries: 10_000,
+            max_inflight_bytes: 512 * 1024 * 1024,
         }
     }
 }
@@ -308,6 +314,30 @@ struct ResendHistory {
 struct SpoolState {
     pending: BTreeMap<String, PendingStudy>,
     assembled_history: BTreeMap<String, ResendHistory>,
+    history_order: VecDeque<String>,
+}
+
+impl SpoolState {
+    fn record_assembled_history(
+        &mut self,
+        study_uid_sha256: String,
+        entry: ResendHistory,
+        max_entries: usize,
+    ) {
+        if !self.assembled_history.contains_key(&study_uid_sha256) {
+            self.history_order.push_back(study_uid_sha256.clone());
+        }
+        self.assembled_history.insert(study_uid_sha256, entry);
+        if max_entries > 0 {
+            while self.assembled_history.len() > max_entries {
+                if let Some(oldest) = self.history_order.pop_front() {
+                    self.assembled_history.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 impl fmt::Debug for StudySpooler {
@@ -330,6 +360,7 @@ pub struct StudySpooler {
     shutdown_flag: AtomicBool,
     wake: Notify,
     next_seq: AtomicU64,
+    inflight_bytes: AtomicU64,
     bg_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -592,12 +623,13 @@ fn replay_journal(
                 ..
             } => {
                 state.pending.remove(&study_uid);
-                state.assembled_history.insert(
+                state.record_assembled_history(
                     study_uid_sha256,
                     ResendHistory {
                         series_uid_set_hash,
                         receive_count,
                     },
+                    10_000,
                 );
             }
         }
@@ -662,6 +694,7 @@ impl StudySpooler {
             shutdown_flag: AtomicBool::new(false),
             wake: Notify::new(),
             next_seq: AtomicU64::new(1),
+            inflight_bytes: AtomicU64::new(0),
             bg_handle: Mutex::new(None),
         });
 
@@ -697,8 +730,57 @@ impl StudySpooler {
         self.state.lock().await.pending.len()
     }
 
+    pub fn inflight_cached_bytes(&self) -> u64 {
+        self.inflight_bytes.load(Ordering::Relaxed)
+    }
+
+    fn try_reserve_inflight_bytes(&self, add: usize) -> Result<u64, SpoolError> {
+        if add == 0 || self.config.max_inflight_bytes == 0 {
+            return Ok(0);
+        }
+        let add_u64 = add as u64;
+        let max_u64 = self.config.max_inflight_bytes as u64;
+        let mut cur = self.inflight_bytes.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_add(add_u64);
+            if next > max_u64 {
+                return Err(SpoolError::Backpressure(format!(
+                    "inflight cached bytes ({cur} + {add_u64}) exceed max_inflight_bytes ({max_u64})"
+                )));
+            }
+            match self.inflight_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(add_u64),
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    fn release_inflight_bytes(&self, bytes: u64) {
+        if bytes > 0 {
+            self.inflight_bytes
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    Some(cur.saturating_sub(bytes))
+                })
+                .ok();
+        }
+    }
+
     /// Durably accepts a received SOP instance into its study batch and appends to `journal.ndjson`.
     pub async fn accept_sop(&self, envelope: SopEnvelope) -> Result<AcceptOutcome, SpoolError> {
+        let incoming_len = match &envelope.payload {
+            SpoolPayload::Part10Bytes(b) => b.len(),
+            SpoolPayload::StagedFile(_) => 0,
+        };
+        let mut reserved_guard = InflightBytesGuard {
+            counter: &self.inflight_bytes,
+            bytes: self.try_reserve_inflight_bytes(incoming_len)?,
+        };
+
         let SopEnvelope {
             sop_class_uid,
             sop_instance_uid,
@@ -860,19 +942,27 @@ impl StudySpooler {
                 study.active_associations.insert(aid);
                 study.released_at = None;
             }
-            study.sops.insert(
-                sop_instance_uid.clone(),
-                PendingSop {
-                    series_uid: series_uid.clone(),
-                    sop_class_uid,
-                    sop_instance_uid: sop_instance_uid.clone(),
-                    rel_staged_path,
-                    staged_path: dest_path.clone(),
-                    calling_ae,
-                    called_ae,
-                    cached_bytes,
-                },
-            );
+            let prev_len = study
+                .sops
+                .insert(
+                    sop_instance_uid.clone(),
+                    PendingSop {
+                        series_uid: series_uid.clone(),
+                        sop_class_uid,
+                        sop_instance_uid: sop_instance_uid.clone(),
+                        rel_staged_path,
+                        staged_path: dest_path.clone(),
+                        calling_ae,
+                        called_ae,
+                        cached_bytes,
+                    },
+                )
+                .and_then(|old| old.cached_bytes.map(|b| b.len() as u64))
+                .unwrap_or(0);
+            if prev_len > 0 {
+                self.release_inflight_bytes(prev_len);
+            }
+            reserved_guard.disarm();
             (study.sops.len(), st.pending.len())
         };
 
@@ -1005,6 +1095,15 @@ impl StudySpooler {
         batch: PendingStudy,
     ) -> Result<AssembledStudySummary, SpoolError> {
         let started = Instant::now();
+        let batch_cached_bytes: u64 = batch
+            .sops
+            .values()
+            .filter_map(|s| s.cached_bytes.as_ref().map(|b| b.len() as u64))
+            .sum();
+        let _inflight_release = InflightBytesGuard {
+            counter: &self.inflight_bytes,
+            bytes: batch_cached_bytes,
+        };
         let study_uid = batch.study_uid;
         let study_uid_sha256 = batch.study_uid_sha256;
         let sop_count = batch.sops.len();
@@ -1198,12 +1297,13 @@ impl StudySpooler {
 
         {
             let mut st = self.state.lock().await;
-            st.assembled_history.insert(
+            st.record_assembled_history(
                 study_uid_sha256.clone(),
                 ResendHistory {
                     series_uid_set_hash: series_uid_set_hash.clone(),
                     receive_count,
                 },
+                self.config.max_history_entries,
             );
         }
 
@@ -1403,6 +1503,7 @@ mod tests {
             max_study_wait_ms: 60_000,
             scan_interval_ms: 50,
             deid: None,
+            ..SpoolConfig::default()
         };
 
         // First spooler accepts a SOP and simulates hard crash before flushing.
@@ -1464,6 +1565,7 @@ mod tests {
             max_study_wait_ms: 60_000,
             scan_interval_ms: 20,
             deid: None,
+            ..SpoolConfig::default()
         };
         let spooler =
             StudySpooler::open(cfg, Some(Arc::clone(&store)), Some(Arc::clone(&webhooks)), Some(Arc::clone(&metrics)))
@@ -1527,5 +1629,101 @@ mod tests {
         assert!(prom.contains("dicom_lance_spool_studies_active 0"));
 
         spooler.shutdown().await.expect("shutdown");
+    }
+
+    #[test]
+    fn evicts_oldest_assembled_history_when_cap_exceeded() {
+        let mut state = SpoolState::default();
+        for i in 0..5 {
+            state.record_assembled_history(
+                format!("hash-{i}"),
+                ResendHistory {
+                    series_uid_set_hash: format!("s-{i}"),
+                    receive_count: 1,
+                },
+                3,
+            );
+        }
+        assert_eq!(state.assembled_history.len(), 3);
+        assert!(!state.assembled_history.contains_key("hash-0"));
+        assert!(!state.assembled_history.contains_key("hash-1"));
+        assert!(state.assembled_history.contains_key("hash-4"));
+    }
+
+    #[tokio::test]
+    async fn rejects_sop_with_backpressure_when_inflight_byte_budget_exceeded() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p10 = make_part10("1.2.3.300", "1.2.3.300.1", "1.2.3.300.1.1", 8, true);
+        let cfg = SpoolConfig {
+            spool_dir: dir.path().join("spool"),
+            ingest_mode: IngestMode::Staging,
+            grace_ms: 5_000,
+            idle_debounce_ms: 10_000,
+            max_study_wait_ms: 60_000,
+            scan_interval_ms: 50,
+            deid: None,
+            max_history_entries: 100,
+            max_inflight_bytes: p10.len() + 32,
+        };
+        let spooler = StudySpooler::open(cfg, None, None, None).expect("open");
+
+        spooler
+            .accept_sop(SopEnvelope {
+                sop_class_uid: "1.2.840.10008.5.1.4.1.1.2".to_string(),
+                sop_instance_uid: "1.2.3.300.1.1".to_string(),
+                transfer_syntax_uid: uids::EXPLICIT_VR_LITTLE_ENDIAN.to_string(),
+                study_instance_uid: None,
+                series_instance_uid: None,
+                calling_ae: Some("CT_01".to_string()),
+                called_ae: Some("TOMO".to_string()),
+                association_id: Some(1),
+                payload: SpoolPayload::Part10Bytes(p10.clone()),
+            })
+            .await
+            .expect("first SOP fits within inflight budget");
+
+        let err = spooler
+            .accept_sop(SopEnvelope {
+                sop_class_uid: "1.2.840.10008.5.1.4.1.1.2".to_string(),
+                sop_instance_uid: "1.2.3.300.1.2".to_string(),
+                transfer_syntax_uid: uids::EXPLICIT_VR_LITTLE_ENDIAN.to_string(),
+                study_instance_uid: None,
+                series_instance_uid: None,
+                calling_ae: Some("CT_01".to_string()),
+                called_ae: Some("TOMO".to_string()),
+                association_id: Some(1),
+                payload: SpoolPayload::Part10Bytes(p10),
+            })
+            .await
+            .expect_err("second SOP must hit backpressure");
+        assert!(matches!(err, SpoolError::Backpressure(_)), "got {err:?}");
+
+        let flushed = spooler.flush_all().await.expect("flush");
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(spooler.inflight_cached_bytes(), 0);
+        spooler.shutdown().await.expect("shutdown");
+    }
+}
+
+struct InflightBytesGuard<'a> {
+    counter: &'a AtomicU64,
+    bytes: u64,
+}
+
+impl InflightBytesGuard<'_> {
+    fn disarm(&mut self) {
+        self.bytes = 0;
+    }
+}
+
+impl Drop for InflightBytesGuard<'_> {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.counter
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    Some(cur.saturating_sub(self.bytes))
+                })
+                .ok();
+        }
     }
 }

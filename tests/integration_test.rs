@@ -10762,6 +10762,7 @@ async fn m02_spool_20_slice_ct_single_lance_commit_resend_dedup_and_zero_phi_web
             max_study_wait_ms: 60_000,
             scan_interval_ms: 20,
             deid: None,
+            ..dicom_lance::spool::SpoolConfig::default()
         },
         Some(Arc::clone(&store)),
         Some(Arc::clone(&webhooks)),
@@ -10932,6 +10933,7 @@ async fn m02_header_only_streaming_strips_ct_pixels_including_deflated_and_keeps
             max_study_wait_ms: 60_000,
             scan_interval_ms: 20,
             deid: None,
+            ..dicom_lance::spool::SpoolConfig::default()
         },
         Some(Arc::clone(&store)),
         None,
