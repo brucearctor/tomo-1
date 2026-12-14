@@ -85,6 +85,7 @@ use crate::render::{
     negotiate_rendered_accept, parse_iccprofile_param, parse_quality_param, parse_viewport_param,
     parse_window_param, render_frame_image, RenderFrameInput, RenderOptions, RenderedImageFormat,
 };
+use crate::sc::{build_secondary_capture_part10, CreateSecondaryCaptureRequest};
 use crate::sql::{
     execute_store_sql, format_sql_result_csv, CreateSavedSqlRequest, SavedSqlError, SavedSqlStore,
     SqlQueryError, StoreSqlOptions, DEFAULT_SQL_MAX_ROWS, DEFAULT_SQL_TIMEOUT_MS,
@@ -97,6 +98,9 @@ use crate::store::{
     ProgressCallback, ReembedOptions, RenderedFrameBlob, ResolvedFrameHandle,
     ResolvedInstanceHandle, RetentionPolicy, SearchFilters, SearchMode, SeriesKey, SeriesSummary,
     StoreError, StoreStats, StudySummary,
+};
+use crate::stow_client::{
+    is_stow_destination_uri, parse_stow_destination_uri, send_stow_rs_part10_batch,
 };
 use crate::ups::{
     parse_create_ups_payload, parse_ups_state_change_payload, workitem_to_dicom_json,
@@ -772,6 +776,10 @@ pub fn build_router_with_metrics_jobs_audit_and_webhooks(
         .route(
             "/api/studies/{study}/series/{series}/presentation-states",
             get(get_series_presentation_states).post(create_series_presentation_state),
+        )
+        .route(
+            "/api/studies/{study}/series/{series}/secondary-capture",
+            post(create_series_secondary_capture),
         )
         .route(
             "/api/studies/{study}/series/{series}/nifti",
@@ -1780,9 +1788,14 @@ async fn download_archive_zip(
         .map_err(|e| ApiError::BadRequest(e.to_string()))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct RouteStudyRequest {
+    #[serde(default)]
     pub destination_ae: String,
+    #[serde(default)]
+    pub destination_url: Option<String>,
+    #[serde(default)]
+    pub bearer_token: Option<String>,
     #[serde(default)]
     pub series_uid: Option<String>,
 }
@@ -1816,44 +1829,97 @@ async fn route_study_to_pacs(
         validate_sql_literal(s_uid, "series_instance_uid")?;
     }
 
-    let dest_ae = req.destination_ae.trim().to_string();
-    let Some(dest_addr_str) = state.config.dimse_move_destinations.get(&dest_ae).cloned() else {
-        return Err(ApiError::BadRequest(format!(
-            "unknown or unconfigured move destination AE: {dest_ae}"
-        )));
-    };
-    let parsed_dest = crate::dimse::parse_move_destination_uri(&dest_addr_str)
-        .map_err(|e| ApiError::BadRequest(format!("invalid move destination {dest_ae}: {e}")))?;
+    let explicit_url = req
+        .destination_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let dest_ae_raw = req.destination_ae.trim().to_string();
 
-    let mut resolved_addrs = tokio::net::lookup_host(parsed_dest.address.as_str())
-        .await
-        .map_err(|e| {
-            state.metrics.record_study_route("failure");
-            audit_study_routed(
-                &clean_study,
-                clean_series.as_deref(),
-                &dest_ae,
-                0,
-                0,
-                "failure",
-            );
-            state.audit.record(
-                "study_routed",
-                "failure",
-                auth_ext.as_ref().map(|Extension(c)| c),
-                serde_json::json!({
-                    "study_instance_uid": clean_study,
-                    "series_instance_uid": clean_series,
-                    "destination_ae": dest_ae,
-                    "error": format!("DNS lookup failed: {e}"),
-                }),
-            );
-            ApiError::BadGateway(format!("failed resolving DIMSE destination {dest_ae}: {e}"))
-        })?;
-    let Some(dest_addr) = resolved_addrs.next() else {
-        return Err(ApiError::BadGateway(format!(
-            "no socket addresses resolved for DIMSE destination {dest_ae}"
-        )));
+    enum RouteTarget {
+        Dimse {
+            label: String,
+            parsed: crate::dimse::MoveDestinationTarget,
+            addr: SocketAddr,
+        },
+        Stow {
+            label: String,
+            http_url: String,
+        },
+    }
+
+    let route_target = if let Some(ref url_str) = explicit_url {
+        let parsed_stow = parse_stow_destination_uri(url_str).map_err(ApiError::BadRequest)?;
+        let label = if dest_ae_raw.is_empty() {
+            parsed_stow.original.clone()
+        } else {
+            dest_ae_raw.clone()
+        };
+        RouteTarget::Stow {
+            label,
+            http_url: parsed_stow.http_url,
+        }
+    } else if !dest_ae_raw.is_empty() {
+        let Some(dest_target_str) = state.config.dimse_move_destinations.get(&dest_ae_raw).cloned()
+        else {
+            return Err(ApiError::BadRequest(format!(
+                "unknown or unconfigured move destination AE: {dest_ae_raw}"
+            )));
+        };
+        if is_stow_destination_uri(&dest_target_str) {
+            let parsed_stow =
+                parse_stow_destination_uri(&dest_target_str).map_err(ApiError::BadRequest)?;
+            RouteTarget::Stow {
+                label: dest_ae_raw.clone(),
+                http_url: parsed_stow.http_url,
+            }
+        } else {
+            let parsed_dest = crate::dimse::parse_move_destination_uri(&dest_target_str)
+                .map_err(|e| ApiError::BadRequest(format!("invalid move destination {dest_ae_raw}: {e}")))?;
+            let mut resolved_addrs = tokio::net::lookup_host(parsed_dest.address.clone())
+                .await
+                .map_err(|e| {
+                    state.metrics.record_study_route("failure");
+                    audit_study_routed(
+                        &clean_study,
+                        clean_series.as_deref(),
+                        &dest_ae_raw,
+                        0,
+                        0,
+                        "failure",
+                    );
+                    state.audit.record(
+                        "study_routed",
+                        "failure",
+                        auth_ext.as_ref().map(|Extension(c)| c),
+                        serde_json::json!({
+                            "study_instance_uid": clean_study,
+                            "series_instance_uid": clean_series,
+                            "destination_ae": dest_ae_raw,
+                            "error": format!("DNS lookup failed: {e}"),
+                        }),
+                    );
+                    ApiError::BadGateway(format!(
+                        "failed resolving DIMSE destination {dest_ae_raw}: {e}"
+                    ))
+                })?;
+            let Some(dest_addr) = resolved_addrs.next() else {
+                return Err(ApiError::BadGateway(format!(
+                    "no socket addresses resolved for DIMSE destination {dest_ae_raw}"
+                )));
+            };
+            drop(resolved_addrs);
+            RouteTarget::Dimse {
+                label: dest_ae_raw.clone(),
+                parsed: parsed_dest,
+                addr: dest_addr,
+            }
+        }
+    } else {
+        return Err(ApiError::BadRequest(
+            "either destination_ae or destination_url must be provided".to_string(),
+        ));
     };
 
     let (dataset, handles) = state
@@ -1879,57 +1945,111 @@ async fn route_study_to_pacs(
         part10_files.push(dcm_bytes);
     }
 
-    let local_ae = state
-        .config
-        .dimse_ae_title
-        .as_deref()
-        .unwrap_or("DICOMLANCE");
     let slices: Vec<&[u8]> = part10_files.iter().map(Vec::as_slice).collect();
-    let statuses = crate::dimse::send_c_store_part10_batch_to_resolved_target(
-        dest_addr,
-        &parsed_dest,
-        local_ae,
-        &dest_ae,
-        &slices,
-        state.config.dimse_outbound_tls.as_ref(),
-    )
-    .await
-    .map_err(|e| {
-        state.metrics.record_study_route("failure");
-        audit_study_routed(
-            &clean_study,
-            clean_series.as_deref(),
-            &dest_ae,
-            0,
-            total,
-            "failure",
-        );
-        state.audit.record(
-            "study_routed",
-            "failure",
-            auth_ext.as_ref().map(|Extension(c)| c),
-            serde_json::json!({
-                "study_instance_uid": clean_study,
-                "series_instance_uid": clean_series,
-                "destination_ae": dest_ae,
-                "instances_total": total,
-                "instances_sent": 0,
-                "instances_failed": total,
-            }),
-        );
-        ApiError::BadGateway(format!("DIMSE C-STORE forwarding to {dest_ae} failed: {e}"))
-    })?;
-
-    let mut sent = 0usize;
-    let mut failed = 0usize;
-    for st in statuses {
-        if st == crate::dimse::DIMSE_STATUS_SUCCESS {
-            sent += 1;
-            state.metrics.record_dimse_c_move_instance_sent();
-        } else {
-            failed += 1;
+    let (dest_label, sent, failed) = match route_target {
+        RouteTarget::Stow { label, http_url } => {
+            match send_stow_rs_part10_batch(
+                &http_url,
+                &slices,
+                req.bearer_token.as_deref(),
+                std::time::Duration::from_secs(30),
+            )
+            .await
+            {
+                Ok(push_res) => {
+                    state.metrics.record_stow_push("success");
+                    (label, push_res.instances_sent, 0usize)
+                }
+                Err(err) => {
+                    state.metrics.record_stow_push("failure");
+                    state.metrics.record_study_route("failure");
+                    audit_study_routed(
+                        &clean_study,
+                        clean_series.as_deref(),
+                        &label,
+                        0,
+                        total,
+                        "failure",
+                    );
+                    state.audit.record(
+                        "study_routed",
+                        "failure",
+                        auth_ext.as_ref().map(|Extension(c)| c),
+                        serde_json::json!({
+                            "study_instance_uid": clean_study,
+                            "series_instance_uid": clean_series,
+                            "destination_ae": label,
+                            "transport": "stow_rs",
+                            "instances_total": total,
+                            "instances_sent": 0,
+                            "instances_failed": total,
+                            "error": err,
+                        }),
+                    );
+                    return Err(ApiError::BadGateway(format!(
+                        "STOW-RS forwarding to {label} failed: {err}"
+                    )));
+                }
+            }
         }
-    }
+        RouteTarget::Dimse {
+            label,
+            parsed,
+            addr,
+        } => {
+            let local_ae = state
+                .config
+                .dimse_ae_title
+                .as_deref()
+                .unwrap_or("DICOMLANCE");
+            let statuses = crate::dimse::send_c_store_part10_batch_to_resolved_target(
+                addr,
+                &parsed,
+                local_ae,
+                &label,
+                &slices,
+                state.config.dimse_outbound_tls.as_ref(),
+            )
+            .await
+            .map_err(|e| {
+                state.metrics.record_study_route("failure");
+                audit_study_routed(
+                    &clean_study,
+                    clean_series.as_deref(),
+                    &label,
+                    0,
+                    total,
+                    "failure",
+                );
+                state.audit.record(
+                    "study_routed",
+                    "failure",
+                    auth_ext.as_ref().map(|Extension(c)| c),
+                    serde_json::json!({
+                        "study_instance_uid": clean_study,
+                        "series_instance_uid": clean_series,
+                        "destination_ae": label,
+                        "instances_total": total,
+                        "instances_sent": 0,
+                        "instances_failed": total,
+                    }),
+                );
+                ApiError::BadGateway(format!("DIMSE C-STORE forwarding to {label} failed: {e}"))
+            })?;
+
+            let mut s = 0usize;
+            let mut f = 0usize;
+            for st in statuses {
+                if st == crate::dimse::DIMSE_STATUS_SUCCESS {
+                    s += 1;
+                    state.metrics.record_dimse_c_move_instance_sent();
+                } else {
+                    f += 1;
+                }
+            }
+            (label, s, f)
+        }
+    };
 
     let (outcome, status_str) = if failed > 0 && sent == 0 {
         ("failure", "failed")
@@ -1942,7 +2062,7 @@ async fn route_study_to_pacs(
     audit_study_routed(
         &clean_study,
         clean_series.as_deref(),
-        &dest_ae,
+        &dest_label,
         sent,
         failed,
         outcome,
@@ -1954,7 +2074,7 @@ async fn route_study_to_pacs(
         serde_json::json!({
             "study_instance_uid": clean_study,
             "series_instance_uid": clean_series,
-            "destination_ae": dest_ae,
+            "destination_ae": dest_label,
             "instances_total": total,
             "instances_sent": sent,
             "instances_failed": failed,
@@ -1964,7 +2084,7 @@ async fn route_study_to_pacs(
     Ok(Json(RouteStudyResponse {
         study_instance_uid: clean_study,
         series_instance_uid: clean_series,
-        destination_ae: dest_ae,
+        destination_ae: dest_label,
         instances_total: total,
         instances_sent: sent,
         instances_failed: failed,
@@ -2692,6 +2812,137 @@ async fn create_series_presentation_state(
             "pr_series_instance_uid": generated.series_instance_uid,
             "pr_sop_instance_uid": generated.sop_instance_uid,
             "summary": generated.summary,
+            "ingested_instances": report.series_ingested,
+        })),
+    )
+        .into_response())
+}
+
+async fn create_series_secondary_capture(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    AxumPath((study, series)): AxumPath<(String, String)>,
+    Json(req): Json<CreateSecondaryCaptureRequest>,
+) -> Result<Response, ApiError> {
+    validate_sql_literal(&study, "study_instance_uid")?;
+    validate_sql_literal(&series, "series_instance_uid")?;
+
+    let parent = state
+        .store
+        .get_series_summary(&study, &series)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("series not found: {study}/{series}")))?;
+
+    let blob = if let Some(ref sop_uid) = req.sop_instance_uid {
+        let frame_num = req.frame_index.map(|i| (i + 1) as i32).unwrap_or(1);
+        let mut frames = state
+            .store
+            .read_frames_for_render(&study, &series, sop_uid.trim(), &[frame_num])
+            .await?;
+        frames.pop().ok_or_else(|| {
+            ApiError::NotFound(format!(
+                "missing frame {frame_num} for instance {sop_uid} in {study}/{series}"
+            ))
+        })?
+    } else if let Some(idx) = req.frame_index {
+        let descriptors = state
+            .store
+            .get_series_frame_descriptors(&study, &series)
+            .await?;
+        let target = descriptors.get(idx).ok_or_else(|| {
+            ApiError::NotFound(format!(
+                "frame index {idx} out of bounds for series {study}/{series}"
+            ))
+        })?;
+        let mut frames = state
+            .store
+            .read_frames_for_render(
+                &study,
+                &series,
+                &target.sop_instance_uid,
+                &[target.frame_number],
+            )
+            .await?;
+        frames.pop().ok_or_else(|| {
+            ApiError::NotFound(format!("missing frame blob for index {idx} in {study}/{series}"))
+        })?
+    } else {
+        state
+            .store
+            .read_series_middle_frame_for_render(&study, &series)
+            .await?
+    };
+
+    let render_input = RenderFrameInput {
+        rows: blob.rows,
+        columns: blob.columns,
+        samples_per_pixel: blob.samples_per_pixel,
+        bits_allocated: blob.bits_allocated,
+        pixel_representation: blob.pixel_representation,
+        photometric_interpretation: blob.photometric_interpretation,
+        rescale_slope: blob.rescale_slope,
+        rescale_intercept: blob.rescale_intercept,
+        window_center: blob.window_center,
+        window_width: blob.window_width,
+        bytes: blob.bytes,
+    };
+
+    let deid = effective_deid(&state.config.deid, req.deidentify);
+    let generated = tokio::task::spawn_blocking(move || {
+        let sc = build_secondary_capture_part10(&parent, &render_input, &req)?;
+        let parsed = parse_dicom_instances_with_deid(
+            &[Bytes::from(sc.dcm_bytes.clone())],
+            deid.as_ref(),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok::<_, String>((sc, parsed))
+    })
+    .await
+    .map_err(|e| ApiError::BadRequest(e.to_string()))?
+    .map_err(ApiError::BadRequest)?;
+
+    let (sc, parsed) = generated;
+    let report = state.store.ingest(&parsed).await?;
+    state.store.invalidate_cache().await;
+    state
+        .metrics
+        .record_ingest(report.series_ingested, report.frames_ingested);
+    state.metrics.record_sc_created();
+    state.audit.record(
+        "sc_created",
+        "ok",
+        auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "study_instance_uid": sc.study_instance_uid,
+            "referenced_series_uid": sc.referenced_series_uid,
+            "sc_series_instance_uid": sc.series_instance_uid,
+            "sc_sop_instance_uid": sc.sop_instance_uid,
+            "rows": sc.rows,
+            "columns": sc.columns,
+        }),
+    );
+    emit_domain_event(
+        &state,
+        "sc.created",
+        serde_json::json!({
+            "study_instance_uid": sc.study_instance_uid,
+            "referenced_series_uid": sc.referenced_series_uid,
+            "sc_series_instance_uid": sc.series_instance_uid,
+            "sc_sop_instance_uid": sc.sop_instance_uid,
+            "rows": sc.rows,
+            "columns": sc.columns,
+        }),
+    );
+
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "study_instance_uid": sc.study_instance_uid,
+            "referenced_series_uid": sc.referenced_series_uid,
+            "sc_series_instance_uid": sc.series_instance_uid,
+            "sc_sop_instance_uid": sc.sop_instance_uid,
+            "rows": sc.rows,
+            "columns": sc.columns,
             "ingested_instances": report.series_ingested,
         })),
     )

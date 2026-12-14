@@ -23,6 +23,7 @@ use crate::onnx_embed::{parse_image_norm_preset, OnnxEmbedder, OnnxEmbedderConfi
 use crate::spool::{IngestMode, SpoolConfig, StudySpooler};
 use crate::sql::{execute_lance_sql, format_batches, QueryFormat, QueryOptions};
 use crate::store::DicomLanceStore;
+use crate::stow_client::parse_stow_destination_uri;
 use crate::webhooks::{
     validate_webhook_events, validate_webhook_url, WebhookDispatcher, WebhookTargetConfig,
     DEFAULT_WEBHOOK_MAX_RETRIES, DEFAULT_WEBHOOK_TIMEOUT_MS,
@@ -185,6 +186,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                        --spool-idle-ms <N>        In-study idle debounce ms (default: 5000)\n  \
                        --spool-max-wait-ms <N>    Max study assembly wait cap ms (default: 60000)\n  \
                        --dimse-move-dest <AE=H:P> Register C-MOVE / HTTP PACS destination (host:port or tls://host:port[?sni=host])\n  \
+                       --stow-dest <AE=URL>       Register outbound DICOMweb STOW-RS destination (stow://, stows://, http://, https://)\n  \
                        --dimse-tls-cert <PATH>    PEM certificate chain for DIMSE TLS SCP\n  \
                        --dimse-tls-key <PATH>     PEM private key for DIMSE TLS SCP\n  \
                        --dimse-tls-client-ca <P>  Optional PEM client CA for DIMSE mTLS\n  \
@@ -408,6 +410,18 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Ok(raw) => parse_move_destinations(&raw)?,
         Err(_) => std::collections::BTreeMap::new(),
     };
+    if let Ok(raw) = std::env::var("STOW_DESTINATIONS") {
+        for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let Some((ae_raw, url_raw)) = part.split_once('=') else {
+                return Err(Box::new(std::io::Error::other(format!(
+                    "invalid STOW_DESTINATIONS entry {part:?}: expected AE=URL"
+                ))));
+            };
+            let ae = validate_ae_title(ae_raw)?;
+            let target = parse_stow_destination_uri(url_raw).map_err(std::io::Error::other)?;
+            dimse_move_dests.insert(ae, target.original);
+        }
+    }
     let mut dimse_tls_cert = std::env::var("DIMSE_TLS_CERT")
         .ok()
         .map(|s| s.trim().to_string())
@@ -743,6 +757,21 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(v) = args.next() {
                     for (ae, dst) in parse_move_destinations(&v)? {
                         dimse_move_dests.insert(ae, dst);
+                    }
+                }
+            }
+            "--stow-dest" => {
+                if let Some(v) = args.next() {
+                    for part in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        let Some((ae_raw, url_raw)) = part.split_once('=') else {
+                            return Err(Box::new(std::io::Error::other(format!(
+                                "invalid --stow-dest entry {part:?}: expected AE=URL"
+                            ))));
+                        };
+                        let ae = validate_ae_title(ae_raw)?;
+                        let target =
+                            parse_stow_destination_uri(url_raw).map_err(std::io::Error::other)?;
+                        dimse_move_dests.insert(ae, target.original);
                     }
                 }
             }

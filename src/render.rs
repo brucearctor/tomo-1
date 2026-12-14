@@ -476,12 +476,12 @@ fn fit_viewport_dims(src_w: u32, src_h: u32, vp: ViewportSpec) -> (u32, u32) {
     (out_w, out_h)
 }
 
-/// Applies modality rescale + VOI LUT windowing + aspect-preserving viewport scaling and encodes PNG/JPEG.
-pub fn render_frame_image(
+/// Applies modality rescale + VOI LUT windowing + aspect-preserving viewport scaling,
+/// returning `(width, height, channels, interleaved_u8_pixels)`.
+fn render_frame_pixels(
     frame: &RenderFrameInput,
-    format: RenderedImageFormat,
     opts: &RenderOptions,
-) -> Result<Vec<u8>, String> {
+) -> Result<(u32, u32, usize, Vec<u8>), String> {
     if frame.rows <= 0
         || frame.columns <= 0
         || frame.rows as u32 > MAX_DIMENSION
@@ -495,7 +495,6 @@ pub fn render_frame_image(
     if frame.bits_allocated <= 0 {
         return Err(format!("invalid bits_allocated: {}", frame.bits_allocated));
     }
-    let quality = parse_quality_param(Some(opts.quality))?;
 
     let rows = frame.rows as usize;
     let cols = frame.columns as usize;
@@ -631,6 +630,36 @@ pub fn render_frame_image(
     } else {
         (cols as u32, rows as u32, base_pixels)
     };
+
+    Ok((out_w, out_h, channels, final_pixels))
+}
+
+/// Renders a frame to interleaved 8-bit RGB (`[R, G, B, ...]`) suitable for Secondary Capture creation.
+pub fn render_frame_rgb8(
+    frame: &RenderFrameInput,
+    opts: &RenderOptions,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let (out_w, out_h, channels, pixels) = render_frame_pixels(frame, opts)?;
+    if channels == 3 {
+        return Ok((out_w, out_h, pixels));
+    }
+    let mut rgb = Vec::with_capacity(pixels.len() * 3);
+    for v in pixels {
+        rgb.push(v);
+        rgb.push(v);
+        rgb.push(v);
+    }
+    Ok((out_w, out_h, rgb))
+}
+
+/// Applies modality rescale + VOI LUT windowing + aspect-preserving viewport scaling and encodes PNG/JPEG.
+pub fn render_frame_image(
+    frame: &RenderFrameInput,
+    format: RenderedImageFormat,
+    opts: &RenderOptions,
+) -> Result<Vec<u8>, String> {
+    let quality = parse_quality_param(Some(opts.quality))?;
+    let (out_w, out_h, channels, final_pixels) = render_frame_pixels(frame, opts)?;
 
     match format {
         RenderedImageFormat::Png => {

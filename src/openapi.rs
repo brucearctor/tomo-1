@@ -332,6 +332,13 @@ pub fn build_openapi_spec() -> Value {
     );
     add_path(
         &mut paths,
+        "/api/studies/{study}/series/{series}/secondary-capture",
+        json!({
+            "post": op("Render and ingest a DICOM Secondary Capture (SC) Part-10 RGB image with optional burned-in overlays", "annotate", &["Studies"], None)
+        }),
+    );
+    add_path(
+        &mut paths,
         "/api/studies/{study}/series/{series}/nifti",
         json!({
             "get": op(

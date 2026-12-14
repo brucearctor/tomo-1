@@ -11086,3 +11086,180 @@ async fn m02_header_only_streaming_strips_ct_pixels_including_deflated_and_keeps
     scp_task.abort();
     spooler.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn m03_secondary_capture_encode_ingest_and_wado_roundtrip() {
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(DicomLanceStore::new(tmp.path()));
+    seed_phantoms_into_store(&store).await.unwrap();
+
+    let metrics = Arc::new(AppMetrics::new());
+    let app = build_router_with_metrics(
+        Arc::clone(&store),
+        None,
+        ServerConfig::default(),
+        Arc::clone(&metrics),
+    );
+
+    let payload = serde_json::json!({
+        "series_description": "AI Summary SC",
+        "banner_text": "ROI DETECTED",
+        "boxes": [
+            {
+                "x": 8,
+                "y": 16,
+                "width": 16,
+                "height": 16,
+                "color_rgb": [255, 48, 48],
+                "label": "N1",
+                "thickness": 2
+            }
+        ],
+        "seed": "m03-sc-seed"
+    });
+
+    let uri = format!("/api/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/secondary-capture");
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(&uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let body: serde_json::Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let sc_series_uid = body["sc_series_instance_uid"].as_str().unwrap().to_string();
+    let sc_sop_uid = body["sc_sop_instance_uid"].as_str().unwrap().to_string();
+    assert_eq!(body["referenced_series_uid"], CT_SERIES_UID);
+    assert_eq!(body["ingested_instances"], 1);
+
+    let sc_summary = store
+        .get_series_summary(CT_STUDY_UID, &sc_series_uid)
+        .await
+        .unwrap()
+        .expect("SC series stored in Lance");
+    assert_eq!(sc_summary.modality, "SC");
+    assert_eq!(sc_summary.series_description, "AI Summary SC");
+    assert_eq!(sc_summary.referenced_series_uids, vec![CT_SERIES_UID]);
+    assert_eq!(sc_summary.frame_count, 1);
+
+    // Retrieve rendered PNG of the newly ingested Secondary Capture via WADO-RS /rendered
+    let rendered_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/dicomweb/studies/{CT_STUDY_UID}/series/{sc_series_uid}/instances/{sc_sop_uid}/frames/1/rendered"
+                ))
+                .header(header::ACCEPT, "image/png")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rendered_res.status(), StatusCode::OK);
+    let png_bytes = rendered_res.into_body().collect().await.unwrap().to_bytes();
+    assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    let prom = metrics.render_prometheus(None);
+    assert!(prom.contains("dicom_lance_sc_created_total 1"));
+}
+
+#[tokio::test]
+async fn m03_route_study_outbound_stow_rs_loopback() {
+    let src_tmp = TempDir::new().unwrap();
+    let src_store = Arc::new(DicomLanceStore::new(src_tmp.path()));
+    seed_phantoms_into_store(&src_store).await.unwrap();
+
+    let src_metrics = Arc::new(AppMetrics::new());
+    let src_app = build_router_with_metrics(
+        Arc::clone(&src_store),
+        None,
+        ServerConfig::default(),
+        Arc::clone(&src_metrics),
+    );
+
+    // Create a Secondary Capture first on source store
+    let sc_res = src_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/secondary-capture"
+                ))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "series_description": "STOW Forwarded SC",
+                        "seed": "m03-stow-seed"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sc_res.status(), StatusCode::CREATED);
+    let sc_json: serde_json::Value =
+        serde_json::from_slice(&sc_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let sc_series_uid = sc_json["sc_series_instance_uid"].as_str().unwrap().to_string();
+
+    // Stand up a remote DICOMweb STOW-RS receiver store on loopback HTTP
+    let dst_tmp = TempDir::new().unwrap();
+    let dst_store = Arc::new(DicomLanceStore::new(dst_tmp.path()));
+    let dst_app = build_router(Arc::clone(&dst_store), None);
+    let dst_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dst_addr = dst_listener.local_addr().unwrap();
+    let dst_task = tokio::spawn(async move {
+        let _ = axum::serve(dst_listener, dst_app).await;
+    });
+
+    // Push ONLY the SC series via POST /api/studies/{study}/route using stow:// URL
+    let route_res = src_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/studies/{CT_STUDY_UID}/route"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "destination_url": format!("stow://{dst_addr}/dicomweb/studies"),
+                        "series_uid": sc_series_uid
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(route_res.status(), StatusCode::OK);
+    let route_json: serde_json::Value =
+        serde_json::from_slice(&route_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(route_json["status"], "ok");
+    assert_eq!(route_json["instances_total"], 1);
+    assert_eq!(route_json["instances_sent"], 1);
+    assert_eq!(route_json["instances_failed"], 0);
+
+    // Verify remote STOW-RS receiver store indexed the Secondary Capture series
+    let remote_sc = dst_store
+        .get_series_summary(CT_STUDY_UID, &sc_series_uid)
+        .await
+        .unwrap()
+        .expect("remote store received SC via STOW-RS");
+    assert_eq!(remote_sc.modality, "SC");
+    assert_eq!(remote_sc.series_description, "STOW Forwarded SC");
+
+    let prom = src_metrics.render_prometheus(None);
+    assert!(prom.contains("dicom_lance_stow_pushes_total{outcome=\"success\"} 1"));
+    assert!(prom.contains("dicom_lance_study_routes_total{outcome=\"success\"} 1"));
+
+    dst_task.abort();
+}

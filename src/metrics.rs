@@ -109,6 +109,8 @@ pub fn classify_http_route(path: &str) -> &'static str {
                 "/api/studies/{study}/series/{series}/inference"
             } else if p.ends_with("/presentation-states") {
                 "/api/studies/{study}/series/{series}/presentation-states"
+            } else if p.ends_with("/secondary-capture") {
+                "/api/studies/{study}/series/{series}/secondary-capture"
             } else if p.ends_with("/segmentations") {
                 "/api/studies/{study}/series/{series}/segmentations"
             } else if p.ends_with("/nifti") {
@@ -284,6 +286,8 @@ pub struct AppMetrics {
     sse_events_sent_total: AtomicU64,
     inference_runs_total: RwLock<BTreeMap<(String, &'static str), u64>>,
     gsps_created_total: AtomicU64,
+    sc_created_total: AtomicU64,
+    stow_pushes_total: RwLock<BTreeMap<&'static str, u64>>,
     study_complete_duration: LatencyHistogram,
     spool_studies_active: AtomicI64,
 }
@@ -335,6 +339,8 @@ impl AppMetrics {
             sse_events_sent_total: AtomicU64::new(0),
             inference_runs_total: RwLock::new(BTreeMap::new()),
             gsps_created_total: AtomicU64::new(0),
+            sc_created_total: AtomicU64::new(0),
+            stow_pushes_total: RwLock::new(BTreeMap::new()),
             study_complete_duration: LatencyHistogram::default(),
             spool_studies_active: AtomicI64::new(0),
         }
@@ -502,6 +508,16 @@ impl AppMetrics {
 
     pub fn record_gsps_created(&self) {
         self.gsps_created_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_sc_created(&self) {
+        self.sc_created_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_stow_push(&self, outcome: &'static str) {
+        if let Ok(mut map) = self.stow_pushes_total.write() {
+            *map.entry(outcome).or_insert(0) += 1;
+        }
     }
 
     pub fn record_study_complete_duration(&self, duration: Duration) {
@@ -925,6 +941,31 @@ impl AppMetrics {
             "dicom_lance_gsps_created_total {}",
             self.gsps_created_total.load(Ordering::Relaxed)
         );
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_sc_created_total Total DICOM Secondary Capture (SC) objects created."
+        );
+        let _ = writeln!(out, "# TYPE dicom_lance_sc_created_total counter");
+        let _ = writeln!(
+            out,
+            "dicom_lance_sc_created_total {}",
+            self.sc_created_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_stow_pushes_total Total outbound STOW-RS push requests by outcome."
+        );
+        let _ = writeln!(out, "# TYPE dicom_lance_stow_pushes_total counter");
+        if let Ok(map) = self.stow_pushes_total.read() {
+            for (outcome, count) in map.iter() {
+                let _ = writeln!(
+                    out,
+                    "dicom_lance_stow_pushes_total{{outcome=\"{outcome}\"}} {count}"
+                );
+            }
+        }
 
         let (sc_buckets, sc_count, sc_sum) = self.study_complete_duration.snapshot();
         let _ = writeln!(
