@@ -713,6 +713,7 @@ impl StudySpooler {
 
         let spool_dir = self.config.spool_dir.clone();
         let stages_part10 = self.config.ingest_mode.stages_part10();
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let strip_headers = self.config.ingest_mode.strips_pixel_data_for_images()
             && !is_non_pixel_result_sop_class(&sop_class_uid);
 
@@ -771,12 +772,20 @@ impl StudySpooler {
 
             let study_uid_sha256 = sha256_hex(&study_uid);
             let sop_hash = sha256_hex(&sop_instance_uid);
-            let bucket = if stages_part10 { "staging" } else { "inflight" };
-            let rel_staged_path = format!(
-                "{bucket}/{}/{}.dcm",
-                short_hash_16(&study_uid_sha256),
-                short_hash_16(&sop_hash)
-            );
+            let rel_staged_path = if stages_part10 {
+                format!(
+                    "staging/{}/{}.dcm",
+                    short_hash_16(&study_uid_sha256),
+                    short_hash_16(&sop_hash)
+                )
+            } else {
+                format!(
+                    "inflight/{}_{}_{}.dcm",
+                    short_hash_16(&study_uid_sha256),
+                    short_hash_16(&sop_hash),
+                    seq
+                )
+            };
             let dest_path = spool_dir.join(&rel_staged_path);
 
             if let Some(src_path) = tmp_source_path {
@@ -1031,6 +1040,15 @@ impl StudySpooler {
             (count, is_dup)
         };
 
+        let consumed_inflight_paths: Vec<PathBuf> = if !ingest_mode.stages_part10() {
+            batch
+                .sops
+                .values()
+                .map(|s| s.staged_path.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
         let sops_vec: Vec<PendingSop> = batch.sops.into_values().collect();
         let deid_cfg = self.config.deid.clone();
 
@@ -1189,13 +1207,8 @@ impl StudySpooler {
             );
         }
 
-        if !ingest_mode.stages_part10() {
-            let inflight_dir = self
-                .config
-                .spool_dir
-                .join("inflight")
-                .join(short_hash_16(&study_uid_sha256));
-            let _ = tokio::fs::remove_dir_all(inflight_dir).await;
+        for path in consumed_inflight_paths {
+            let _ = tokio::fs::remove_file(path).await;
         }
 
         if let Some(m) = &self.metrics {
@@ -1473,7 +1486,18 @@ mod tests {
             .expect("accept 1");
         spooler.notify_association_released(1).await;
 
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        let mut first_completed = false;
+        for _ in 0..250 {
+            if metrics
+                .render_prometheus(None)
+                .contains("dicom_lance_study_complete_duration_seconds_count 1")
+            {
+                first_completed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(first_completed, "first study assembly did not complete within 5s");
         assert_eq!(spooler.active_study_count().await, 0);
 
         // Second identical study resend detects duplicate (study_uid, series_uid_set_hash)

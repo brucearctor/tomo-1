@@ -5874,10 +5874,12 @@ mod tests {
         let wh_reg = dir.path().join("wh_reg");
 
         let make_batch = || {
-            let mut rec = SeriesRecord::default();
-            rec.study_instance_uid = "1.2.3.400".to_string();
-            rec.series_instance_uid = "1.2.3.400.1".to_string();
-            rec.modality = "CT".to_string();
+            let rec = SeriesRecord {
+                study_instance_uid: "1.2.3.400".to_string(),
+                series_instance_uid: "1.2.3.400.1".to_string(),
+                modality: "CT".to_string(),
+                ..Default::default()
+            };
             vec![IngestedSeries {
                 series: rec,
                 frames: Vec::new(),

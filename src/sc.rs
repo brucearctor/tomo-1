@@ -166,12 +166,10 @@ fn draw_rect_filled(
     rgb: &mut [u8],
     img_w: i32,
     img_h: i32,
-    x: i32,
-    y: i32,
-    rw: i32,
-    rh: i32,
+    rect: [i32; 4],
     color: [u8; 3],
 ) {
+    let [x, y, rw, rh] = rect;
     if rw <= 0 || rh <= 0 {
         return;
     }
@@ -223,17 +221,17 @@ fn draw_bounding_box(rgb: &mut [u8], img_w: i32, img_h: i32, bbox: &ScBoundingBo
     let w = bbox.width;
     let h = bbox.height;
 
-    draw_rect_filled(rgb, img_w, img_h, x, y, w, t, color);
-    draw_rect_filled(rgb, img_w, img_h, x, y + h - t, w, t, color);
-    draw_rect_filled(rgb, img_w, img_h, x, y, t, h, color);
-    draw_rect_filled(rgb, img_w, img_h, x + w - t, y, t, h, color);
+    draw_rect_filled(rgb, img_w, img_h, [x, y, w, t], color);
+    draw_rect_filled(rgb, img_w, img_h, [x, y + h - t, w, t], color);
+    draw_rect_filled(rgb, img_w, img_h, [x, y, t, h], color);
+    draw_rect_filled(rgb, img_w, img_h, [x + w - t, y, t, h], color);
 
     if let Some(ref lbl) = bbox.label {
         let trimmed = lbl.trim();
         if !trimmed.is_empty() {
             let ly = if y >= 10 { y - 9 } else { y + t + 2 };
             let bg_w = ((trimmed.chars().count() as i32) * 6 + 4).min(img_w.saturating_sub(x));
-            draw_rect_filled(rgb, img_w, img_h, x, ly.saturating_sub(1), bg_w, 9, [0, 0, 0]);
+            draw_rect_filled(rgb, img_w, img_h, [x, ly.saturating_sub(1), bg_w, 9], [0, 0, 0]);
             draw_text_5x7(rgb, img_w, img_h, x + 2, ly, trimmed, color);
         }
     }
@@ -275,7 +273,7 @@ pub fn build_secondary_capture_part10(
 
     if let Some(text) = banner {
         let bar_h = 13.min(img_h);
-        draw_rect_filled(&mut rgb, img_w, img_h, 0, 0, img_w, bar_h, [16, 20, 28]);
+        draw_rect_filled(&mut rgb, img_w, img_h, [0, 0, img_w, bar_h], [16, 20, 28]);
         draw_text_5x7(&mut rgb, img_w, img_h, 4, 3, text, [255, 255, 255]);
     }
     for bbox in &req.boxes {
