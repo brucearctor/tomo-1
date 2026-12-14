@@ -30,6 +30,14 @@ Primary merge key: `(study_instance_uid, series_instance_uid)`.
 | `updated_at_micros` | `Int64` | Last ingest/update timestamp (`μs`) |
 | `embedding_model` | `Utf8` | Embedding provenance identifier |
 | `cohort_tags` | `Utf8` | Persistent comma-delimited curation tags |
+| `study_time`, `institution_name`, `station_name`, `device_serial_number` | `Utf8` | Study time & scanner/site identification |
+| `manufacturer`, `manufacturer_model_name`, `scanner_software_version` | `Utf8` | Scanner vendor, model, and software version |
+| `protocol_name`, `convolution_kernel`, `reconstruction_method` | `Utf8` | Acquisition protocol & reconstruction kernel/method |
+| `slice_thickness_mm`, `ctdi_vol` | `Float64` | Acquisition slice thickness (`mm`) and CT dose index (`CTDIvol`) |
+| `referenced_series_uids` | `Utf8` | `(0008,1115)` referenced series UIDs (e.g., SEG/PR/SR targets) |
+
+> [!NOTE]
+> Existing `v0.17.0` `dicom_series.lance` datasets automatically evolve to include the promoted `v0.18.0` columns on write (`store.rs`). Multi-tenant warehouses can also be rooted via `--warehouse-uri` (`LANCE_WAREHOUSE_URI` with `storage://` translation) + `--tenant-slug` (`TENANT_SLUG`), with opt-in `DirectoryNamespace` registration via `--register-lance-namespace`.
 
 ### `dicom_frames.lance` (Slice Geometry, DICOM JSON & Blob V2 Pixels)
 

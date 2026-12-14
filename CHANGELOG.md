@@ -4,6 +4,22 @@ All notable changes to **Tomo (`dicom-lance`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.0] - 2026-12-14
+
+### Added
+- **Acquisition Metadata Promotion, Nested Functional Groups & v0.17→v0.18 Lance Schema Evolution (`src/dicom_ingest.rs`, `src/schema.rs`, `src/qido.rs`, `src/store.rs`)**:
+  - Promoted `12` scalar acquisition columns (`study_time`, `institution_name`, `station_name`, `device_serial_number`, `manufacturer`, `manufacturer_model_name`, `scanner_software_version`, `protocol_name`, `convolution_kernel`, `reconstruction_method`, `slice_thickness_mm`, `ctdi_vol`) plus `referenced_series_uids` (`(0008,1115)`) onto `dicom_series.lance`, with nested `(5200,9229)` Shared Functional Groups extraction and automatic v0.17→v0.18 schema evolution on write.
+- **DIMSE Calling-AE Allowlist, Streaming PDV Ingest Modes & Durable WAL Study Spooler (`src/dimse.rs`, `src/spool.rs`, `src/cli.rs`, `src/metrics.rs`, `src/webhooks.rs`)**:
+  - Added repeatable `--dimse-allowed-calling-ae` (`DIMSE_ALLOWED_CALLING_AES`), `--ingest-mode` (`lance`, `header_only`, `staging`, `both`), durable WAL study assembly (`--spool-dir`, `--spool-grace-ms`, `--spool-idle-ms`, `--spool-max-wait-ms`), `"study.assembled"` webhook/SSE event, and `dicom_lance_study_complete_duration_seconds_*` / `dicom_lance_spool_studies_active` Prometheus metrics.
+- **DICOM Secondary Capture (`SC`) Encoder & Outbound STOW-RS Routing (`src/sc.rs`, `src/stow_client.rs`, `src/api.rs`, `src/render.rs`, `src/metrics.rs`, `src/openapi.rs`, `src/webhooks.rs`)**:
+  - Added `POST /api/studies/{study}/series/{series}/secondary-capture` (`Annotate` role, `"sc.created"` event, `dicom_lance_sc_created_total`) and outbound STOW-RS routing destinations via `--stow-dest` / `STOW_DESTINATIONS` (`stow://`, `stows://`, `http://`, `https://`, `dicom_lance_stow_pushes_total`).
+- **Warehouse Storage Env Parity, `cloud-all` Feature & Opt-In `DirectoryNamespace` (`Cargo.toml`, `src/store.rs`, `src/cli.rs`)**:
+  - Added `--warehouse-uri` (`LANCE_WAREHOUSE_URI` with `storage://` URI translation), `--tenant-slug` (`TENANT_SLUG`), `cloud-all` Cargo feature (`cloud-s3` + `cloud-gcs` + `cloud-azure`), and opt-in `--register-lance-namespace` (`lance-namespace` / `lance-namespace-impls` `DirectoryNamespace` registration).
+- **OIDC Tenant Claims, Startup Security Guards, Zero-PHI Stdout Audit & Optional OTLP Tracing (`src/auth.rs`, `src/audit.rs`, `src/cli.rs`, `src/deid.rs`, `Cargo.toml`)**:
+  - Added `--oidc-tenant-claim` (`OIDC_TENANT_CLAIM`), fail-closed `--expected-tenant` (`EXPECTED_TENANT`), `--disable-static-tokens` (`DISABLE_STATIC_TOKENS`) + non-loopback default de-ID salt startup guards, `--audit-stdout-json` zero-PHI structured JSON stdout audit emission, and optional `--features otlp` + `--otlp-endpoint` (`OTEL_EXPORTER_OTLP_ENDPOINT`).
+- **Pluggable Web API Client & Cornerstone Header Hooks (`web/src/api/client.ts`, `web/src/cornerstone/init.ts`, `web/src/cornerstone/DicomWorkspace.tsx`)**:
+  - Added `configureApiClient` (`resetApiClientConfig`, `getApiBaseUrl`, `getCornerstoneWithCredentials`, `resolveApiUrl`, `resolveApiOrigin`) supporting custom `fetch`, `baseUrl`, and dynamic Cornerstone image-loader header hooks.
+
 ## [0.17.0] - 2026-12-12
 
 ### Added
