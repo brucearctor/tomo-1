@@ -127,6 +127,8 @@ pub fn classify_http_route(path: &str) -> &'static str {
                 "/api/studies/{study}/archive.zip"
             } else if p.ends_with("/route") {
                 "/api/studies/{study}/route"
+            } else if p.ends_with("/prefetch") {
+                "/api/studies/{study}/prefetch"
             } else if p.contains("/series/") {
                 "/api/studies/{study}/series/{series}"
             } else {
@@ -290,6 +292,8 @@ pub struct AppMetrics {
     stow_pushes_total: RwLock<BTreeMap<&'static str, u64>>,
     study_complete_duration: LatencyHistogram,
     spool_studies_active: AtomicI64,
+    prefetch_runs_total: RwLock<BTreeMap<&'static str, u64>>,
+    prefetch_priors_moved_total: AtomicU64,
 }
 
 impl Default for AppMetrics {
@@ -343,6 +347,8 @@ impl AppMetrics {
             stow_pushes_total: RwLock::new(BTreeMap::new()),
             study_complete_duration: LatencyHistogram::default(),
             spool_studies_active: AtomicI64::new(0),
+            prefetch_runs_total: RwLock::new(BTreeMap::new()),
+            prefetch_priors_moved_total: AtomicU64::new(0),
         }
     }
 
@@ -527,6 +533,16 @@ impl AppMetrics {
     pub fn set_spool_studies_active(&self, active: usize) {
         self.spool_studies_active
             .store(active as i64, Ordering::Relaxed);
+    }
+
+    pub fn record_prefetch_run(&self, outcome: &'static str, priors_moved: u64) {
+        if let Ok(mut map) = self.prefetch_runs_total.write() {
+            *map.entry(outcome).or_insert(0) += 1;
+        }
+        if priors_moved > 0 {
+            self.prefetch_priors_moved_total
+                .fetch_add(priors_moved, Ordering::Relaxed);
+        }
     }
 
     /// Renders all counters, gauges, and latency histograms in Prometheus text exposition format (`0.0.4`).
@@ -1005,6 +1021,31 @@ impl AppMetrics {
             out,
             "dicom_lance_spool_studies_active {}",
             self.spool_studies_active.load(Ordering::Relaxed).max(0)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_prefetch_runs_total Total prior-study prefetch evaluations/executions by outcome."
+        );
+        let _ = writeln!(out, "# TYPE dicom_lance_prefetch_runs_total counter");
+        if let Ok(map) = self.prefetch_runs_total.read() {
+            for (outcome, count) in map.iter() {
+                let _ = writeln!(
+                    out,
+                    "dicom_lance_prefetch_runs_total{{outcome=\"{outcome}\"}} {count}"
+                );
+            }
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_prefetch_priors_moved_total Total prior studies successfully transferred via prefetch C-MOVE."
+        );
+        let _ = writeln!(out, "# TYPE dicom_lance_prefetch_priors_moved_total counter");
+        let _ = writeln!(
+            out,
+            "dicom_lance_prefetch_priors_moved_total {}",
+            self.prefetch_priors_moved_total.load(Ordering::Relaxed)
         );
 
         if let Some(st) = stats {

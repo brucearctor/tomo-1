@@ -4000,3 +4000,100 @@ fn pbt_arrow_ipc_cohort_export_and_saved_sql_invariants(tc: TestCase) {
     reloaded.delete(&q.id).unwrap();
     assert!(reloaded.list().is_empty());
 }
+
+#[hegel::test]
+fn pbt_prefetch_selection_invariants(tc: TestCase) {
+    use dicom_lance::prefetch::{select_prior_studies, PrefetchPolicy, StudyCandidate};
+
+    let max_priors = tc.draw(gs::integers::<usize>().min_value(0).max_value(5));
+    let lookback_days = tc.draw(gs::integers::<u32>().min_value(1).max_value(730));
+    let match_modality = tc.draw(gs::booleans());
+    let match_body_part = tc.draw(gs::booleans());
+    let modalities = ["CT", "MR", "MG", "CR"];
+    let body_parts = ["CHEST", "BRAIN", "ABDOMEN", ""];
+
+    let cur_mod = modalities[tc.draw(gs::integers::<usize>().min_value(0).max_value(3))];
+    let cur_bp = body_parts[tc.draw(gs::integers::<usize>().min_value(0).max_value(2))];
+    let current = StudyCandidate {
+        study_instance_uid: "1.2.999.0".to_string(),
+        patient_id: "PAT-A".to_string(),
+        study_date: "20260615".to_string(),
+        modality: cur_mod.to_string(),
+        body_part: cur_bp.to_string(),
+    };
+
+    let n = tc.draw(gs::integers::<usize>().min_value(0).max_value(12));
+    let mut candidates = Vec::with_capacity(n + 1);
+    candidates.push(current.clone());
+    for i in 0..n {
+        if i > 0 && tc.draw(gs::booleans()) {
+            let dup_idx = tc.draw(gs::integers::<usize>().min_value(1).max_value(candidates.len() - 1));
+            candidates.push(candidates[dup_idx].clone());
+            continue;
+        }
+        let uid = format!("1.2.999.{}", i + 1);
+        let pat = if tc.draw(gs::integers::<u8>().min_value(0).max_value(3)) == 0 {
+            "PAT-B"
+        } else {
+            "PAT-A"
+        };
+        let year = tc.draw(gs::integers::<u16>().min_value(2024).max_value(2026));
+        let month = tc.draw(gs::integers::<u8>().min_value(1).max_value(12));
+        let day = tc.draw(gs::integers::<u8>().min_value(1).max_value(28));
+        let m = modalities[tc.draw(gs::integers::<usize>().min_value(0).max_value(3))];
+        let bp = body_parts[tc.draw(gs::integers::<usize>().min_value(0).max_value(3))];
+        candidates.push(StudyCandidate {
+            study_instance_uid: uid,
+            patient_id: pat.to_string(),
+            study_date: format!("{year:04}{month:02}{day:02}"),
+            modality: if m == cur_mod && tc.draw(gs::booleans()) {
+                format!("{m}\\SR")
+            } else {
+                m.to_string()
+            },
+            body_part: bp.to_string(),
+        });
+    }
+
+    let policy = PrefetchPolicy {
+        max_priors,
+        lookback_days,
+        match_modality,
+        match_body_part,
+    };
+    let plan = select_prior_studies(&current, &candidates, &policy);
+
+    assert_eq!(plan.current_study_uid, current.study_instance_uid);
+    assert!(plan.selected_prior_uids.len() <= max_priors);
+    assert!(!plan.selected_prior_uids.contains(&current.study_instance_uid));
+
+    let unique: std::collections::BTreeSet<&str> =
+        plan.selected_prior_uids.iter().map(String::as_str).collect();
+    assert_eq!(unique.len(), plan.selected_prior_uids.len());
+
+    let mut prev_key: Option<(String, String)> = None;
+    for uid in &plan.selected_prior_uids {
+        let cand = candidates
+            .iter()
+            .find(|c| &c.study_instance_uid == uid)
+            .unwrap();
+        assert_eq!(cand.patient_id, current.patient_id);
+        assert!(cand.study_date <= current.study_date);
+        if match_modality {
+            assert!(cand
+                .modality
+                .split('\\')
+                .any(|part| part.trim().eq_ignore_ascii_case(&current.modality)));
+        }
+        if match_body_part && !cand.body_part.is_empty() {
+            assert!(cand.body_part.eq_ignore_ascii_case(&current.body_part));
+        }
+        if let Some((ref pd, ref pu)) = prev_key {
+            assert!(
+                pd > &cand.study_date || (pd == &cand.study_date && pu < uid),
+                "priors not sorted newest-first then UID ascending"
+            );
+        }
+        prev_key = Some((cand.study_date.clone(), uid.clone()));
+    }
+}

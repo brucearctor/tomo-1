@@ -20,6 +20,7 @@ use crate::embedding::HttpEmbedder;
 use crate::metrics::AppMetrics;
 #[cfg(feature = "onnx")]
 use crate::onnx_embed::{parse_image_norm_preset, OnnxEmbedder, OnnxEmbedderConfig};
+use crate::prefetch::{PrefetchConfig, PrefetchPolicy};
 use crate::spool::{IngestMode, SpoolConfig, StudySpooler};
 use crate::sql::{execute_lance_sql, format_batches, QueryFormat, QueryOptions};
 use crate::store::{
@@ -221,7 +222,14 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                        --deidentify-salt <SALT>   HMAC/UID salt for deterministic de-identification\n  \
                        --deid-profile <PROFILE>   PS3.15 profile (basic, retain_longitudinal_dates, retain_safe_private, research_custom)\n  \
                        --deid-policy <PATH>       Optional JSON policy file defining custom keep/remove tags & private creators\n  \
-                       -V, --version              Print version and exit\n  \
+                       --prefetch-auto            Auto-prefetch prior studies via C-FIND/C-MOVE on imaging ingest\n  \
+                       --prefetch-source-ae <AE>  Peer AE registered in --dimse-move-dest to query/pull priors from\n  \
+                       --prefetch-move-dest-ae <AE> Local C-MOVE destination AE (default: --dimse-ae-title)\n  \
+                       --prefetch-max-priors <N>  Maximum prior studies to pull per current study (default: 3)\n  \
+                       --prefetch-lookback-days <D> Prior study lookback window in days (default: 365)\n  \
+                       --prefetch-no-match-modality   Allow priors of any modality\n  \
+                       --prefetch-no-match-body-part  Allow priors of any body part\n  \
+                       -V, --version              Print version and exit\n  \\
                        -h, --help                 Print help and exit",
                     env!("CARGO_PKG_VERSION")
                 );
@@ -452,6 +460,25 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             dimse_move_dests.insert(ae, target.original);
         }
     }
+    let mut prefetch_auto = parse_bool_env("PREFETCH_AUTO").unwrap_or(false);
+    let mut prefetch_source_ae = std::env::var("PREFETCH_SOURCE_AE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut prefetch_move_dest_ae = std::env::var("PREFETCH_MOVE_DEST_AE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut prefetch_max_priors: usize = std::env::var("PREFETCH_MAX_PRIORS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3);
+    let mut prefetch_lookback_days: u32 = std::env::var("PREFETCH_LOOKBACK_DAYS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(365);
+    let mut prefetch_match_modality = parse_bool_env("PREFETCH_MATCH_MODALITY").unwrap_or(true);
+    let mut prefetch_match_body_part = parse_bool_env("PREFETCH_MATCH_BODY_PART").unwrap_or(true);
     let mut dimse_tls_cert = std::env::var("DIMSE_TLS_CERT")
         .ok()
         .map(|s| s.trim().to_string())
@@ -848,6 +875,37 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
+            "--prefetch-auto" => {
+                prefetch_auto = true;
+            }
+            "--prefetch-source-ae" => {
+                if let Some(v) = args.next() {
+                    let trimmed = v.trim().to_string();
+                    prefetch_source_ae = (!trimmed.is_empty()).then_some(trimmed);
+                }
+            }
+            "--prefetch-move-dest-ae" => {
+                if let Some(v) = args.next() {
+                    let trimmed = v.trim().to_string();
+                    prefetch_move_dest_ae = (!trimmed.is_empty()).then_some(trimmed);
+                }
+            }
+            "--prefetch-max-priors" => {
+                if let Some(v) = args.next() {
+                    prefetch_max_priors = v.parse()?;
+                }
+            }
+            "--prefetch-lookback-days" => {
+                if let Some(v) = args.next() {
+                    prefetch_lookback_days = v.parse()?;
+                }
+            }
+            "--prefetch-no-match-modality" => {
+                prefetch_match_modality = false;
+            }
+            "--prefetch-no-match-body-part" => {
+                prefetch_match_body_part = false;
+            }
             "--dimse-tls-cert" => {
                 if let Some(v) = args.next() {
                     let trimmed = v.trim();
@@ -1125,6 +1183,18 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     )
     .map_err(std::io::Error::other)?;
 
+    if prefetch_auto {
+        let Some(ref src_ae) = prefetch_source_ae else {
+            return Err("--prefetch-auto requires --prefetch-source-ae (PREFETCH_SOURCE_AE)".into());
+        };
+        if !dimse_move_dests.contains_key(src_ae) {
+            return Err(format!(
+                "--prefetch-source-ae {src_ae:?} must be registered in --dimse-move-dest (DIMSE_MOVE_DESTINATIONS)"
+            )
+            .into());
+        }
+    }
+
     let oidc = oidc_issuer.map(|issuer| OidcConfig {
         issuer,
         audience: oidc_audience,
@@ -1177,6 +1247,17 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             remote_url: inference_url,
             remote_token: inference_token,
             timeout_secs: 30,
+        },
+        prefetch: PrefetchConfig {
+            enabled: prefetch_auto,
+            source_ae: prefetch_source_ae,
+            move_destination_ae: prefetch_move_dest_ae,
+            policy: PrefetchPolicy {
+                max_priors: prefetch_max_priors,
+                lookback_days: prefetch_lookback_days,
+                match_modality: prefetch_match_modality,
+                match_body_part: prefetch_match_body_part,
+            },
         },
     };
     tracing::info!(

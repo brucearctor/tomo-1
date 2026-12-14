@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
@@ -77,6 +77,10 @@ use crate::part10::{
     negotiate_wado_instance_accept, Part10TransferSyntax, ZipEntryInput,
 };
 use crate::phantom::{generate_phantom_dicom_files, PhantomError};
+use crate::prefetch::{
+    execute_prior_prefetch_with_guard, study_candidate_from_series, PrefetchConfig,
+    PrefetchExecutionReport, PrefetchPolicy,
+};
 use crate::qido::{
     filter_instances, filter_series, filter_studies, format_instance_qido_json,
     format_series_qido_json, format_study_qido_json, match_dicom_date_range, QidoQuery,
@@ -86,6 +90,7 @@ use crate::render::{
     parse_window_param, render_frame_image, RenderFrameInput, RenderOptions, RenderedImageFormat,
 };
 use crate::sc::{build_secondary_capture_part10, CreateSecondaryCaptureRequest};
+use crate::spool::sha256_hex;
 use crate::sql::{
     execute_store_sql, format_sql_result_csv, CreateSavedSqlRequest, SavedSqlError, SavedSqlStore,
     SqlQueryError, StoreSqlOptions, DEFAULT_SQL_MAX_ROWS, DEFAULT_SQL_TIMEOUT_MS,
@@ -134,6 +139,7 @@ pub struct ServerConfig {
     pub ups_auto_label: String,
     pub ups_worklist_path: Option<PathBuf>,
     pub inference: InferenceConfig,
+    pub prefetch: PrefetchConfig,
 }
 
 impl ServerConfig {
@@ -177,6 +183,7 @@ impl Default for ServerConfig {
             ups_auto_label: "AI_TRIAGE".to_string(),
             ups_worklist_path: None,
             inference: InferenceConfig::default(),
+            prefetch: PrefetchConfig::default(),
         }
     }
 }
@@ -193,6 +200,7 @@ pub struct AppState {
     pub worklist: Arc<UpsWorklist>,
     pub events: Arc<EventHub>,
     pub saved_sql: Arc<SavedSqlStore>,
+    pub prefetched_study_uids: Arc<std::sync::RwLock<BTreeSet<String>>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -638,6 +646,8 @@ pub struct ApiStatsResponse {
     pub webhooks_configured: usize,
     pub ups_auto_enqueue: bool,
     pub ups_open_workitems: usize,
+    pub prefetch_enabled: bool,
+    pub prefetch_source_ae: Option<String>,
 }
 
 pub fn build_router(store: Arc<DicomLanceStore>, static_dir: Option<PathBuf>) -> Router {
@@ -749,6 +759,7 @@ pub fn build_router_with_metrics_jobs_audit_and_webhooks(
         worklist,
         events,
         saved_sql,
+        prefetched_study_uids: Arc::new(std::sync::RwLock::new(BTreeSet::new())),
     };
 
     let protected_router = Router::new()
@@ -784,6 +795,7 @@ pub fn build_router_with_metrics_jobs_audit_and_webhooks(
             get(download_series_zip),
         )
         .route("/api/studies/{study}/route", post(route_study_to_pacs))
+        .route("/api/studies/{study}/prefetch", post(prefetch_study_priors))
         .route("/api/maintenance/compact", post(compact_datasets))
         .route("/api/maintenance/reembed", post(reembed_datasets))
         .route("/api/maintenance/retention", post(run_retention_policy))
@@ -1132,6 +1144,8 @@ fn build_api_stats_response(
         webhooks_configured,
         ups_auto_enqueue: cfg.ups_auto_enqueue,
         ups_open_workitems,
+        prefetch_enabled: cfg.prefetch.enabled,
+        prefetch_source_ae: cfg.prefetch.source_ae.clone(),
     }
 }
 
@@ -2115,6 +2129,210 @@ async fn route_study_to_pacs(
         instances_failed: failed,
         status: status_str.to_string(),
     }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PrefetchStudyRequest {
+    #[serde(default)]
+    source_ae: Option<String>,
+    #[serde(default)]
+    move_destination_ae: Option<String>,
+    #[serde(default)]
+    max_priors: Option<usize>,
+    #[serde(default)]
+    lookback_days: Option<u32>,
+    #[serde(default)]
+    match_modality: Option<bool>,
+    #[serde(default)]
+    match_body_part: Option<bool>,
+    #[serde(default)]
+    dry_run: Option<bool>,
+}
+
+async fn run_prefetch_for_study(
+    state: &AppState,
+    study_uid: &str,
+    req: &PrefetchStudyRequest,
+    auth_ctx: Option<&AuthContext>,
+) -> Result<PrefetchExecutionReport, ApiError> {
+    let source_ae = req
+        .source_ae
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            state
+                .config
+                .prefetch
+                .source_ae
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .ok_or_else(|| {
+            ApiError::BadRequest(
+                "source_ae must be provided in request or via --prefetch-source-ae".to_string(),
+            )
+        })?
+        .to_string();
+
+    let Some(source_dest_spec) = state.config.dimse_move_destinations.get(&source_ae).cloned()
+    else {
+        return Err(ApiError::BadRequest(format!(
+            "unknown or unconfigured prefetch source AE: {source_ae}"
+        )));
+    };
+    if is_stow_destination_uri(&source_dest_spec) {
+        return Err(ApiError::BadRequest(format!(
+            "prefetch source AE {source_ae} is configured as a STOW-RS URL; prior-study prefetch requires a DIMSE C-FIND/C-MOVE peer"
+        )));
+    }
+
+    let local_ae = state
+        .config
+        .dimse_ae_title
+        .as_deref()
+        .unwrap_or("DICOMLANCE");
+    let move_dest_ae = req
+        .move_destination_ae
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            state
+                .config
+                .prefetch
+                .move_destination_ae
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or(local_ae)
+        .to_string();
+
+    let policy = PrefetchPolicy {
+        max_priors: req.max_priors.unwrap_or(state.config.prefetch.policy.max_priors),
+        lookback_days: req
+            .lookback_days
+            .unwrap_or(state.config.prefetch.policy.lookback_days),
+        match_modality: req
+            .match_modality
+            .unwrap_or(state.config.prefetch.policy.match_modality),
+        match_body_part: req
+            .match_body_part
+            .unwrap_or(state.config.prefetch.policy.match_body_part),
+    };
+    let dry_run = req.dry_run.unwrap_or(false);
+
+    let rows = state
+        .store
+        .query_series_rows(Some(study_uid), None, None)
+        .await?;
+    let Some(current) = study_candidate_from_series(&rows) else {
+        return Err(ApiError::NotFound(format!(
+            "no series found for study {study_uid}"
+        )));
+    };
+
+    let study_uid_sha256 = sha256_hex(study_uid);
+    let report = match execute_prior_prefetch_with_guard(
+        &state.store,
+        &current,
+        &source_ae,
+        &source_dest_spec,
+        local_ae,
+        &move_dest_ae,
+        state.config.dimse_outbound_tls.as_ref(),
+        &policy,
+        dry_run,
+        Some(&state.prefetched_study_uids),
+    )
+    .await
+    {
+        Ok(rep) => rep,
+        Err(err) => {
+            state.metrics.record_prefetch_run("failure", 0);
+            state.audit.record(
+                "study_prefetched",
+                "failure",
+                auth_ctx,
+                serde_json::json!({
+                    "study_uid_sha256": study_uid_sha256,
+                    "source_ae": source_ae,
+                    "move_destination_ae": move_dest_ae,
+                    "dry_run": dry_run,
+                }),
+            );
+            return Err(ApiError::BadGateway(err));
+        }
+    };
+
+    let priors_moved = report.moved_priors.iter().filter(|p| p.succeeded).count() as u64;
+    let priors_failed = report.moved_priors.iter().filter(|p| !p.succeeded).count();
+    let outcome = if dry_run {
+        "dry_run"
+    } else if priors_failed > 0 && priors_moved == 0 {
+        "failure"
+    } else if priors_failed > 0 {
+        "warning"
+    } else {
+        "success"
+    };
+    state.metrics.record_prefetch_run(outcome, priors_moved);
+    state.audit.record(
+        "study_prefetched",
+        outcome,
+        auth_ctx,
+        serde_json::json!({
+            "study_uid_sha256": study_uid_sha256,
+            "source_ae": report.source_ae,
+            "move_destination_ae": report.move_destination_ae,
+            "dry_run": report.dry_run,
+            "candidates_found": report.candidates_found,
+            "selected_count": report.selected_prior_uids.len(),
+            "already_local_count": report.already_local_uids.len(),
+            "priors_moved": priors_moved,
+            "priors_failed": priors_failed,
+            "total_completed_subops": report.total_completed_subops,
+            "total_failed_subops": report.total_failed_subops,
+        }),
+    );
+
+    if !dry_run {
+        emit_domain_event(
+            state,
+            "prefetch.completed",
+            serde_json::json!({
+                "study_uid_sha256": study_uid_sha256,
+                "source_ae": report.source_ae,
+                "move_destination_ae": report.move_destination_ae,
+                "selected_count": report.selected_prior_uids.len(),
+                "priors_moved": priors_moved,
+                "total_completed_subops": report.total_completed_subops,
+            }),
+        );
+    }
+
+    Ok(report)
+}
+
+async fn prefetch_study_priors(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    AxumPath(study): AxumPath<String>,
+    body: Option<Json<PrefetchStudyRequest>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let clean_study = study.trim().to_string();
+    validate_sql_literal(&clean_study, "study_instance_uid")?;
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let report = run_prefetch_for_study(
+        &state,
+        &clean_study,
+        &req,
+        auth_ext.as_ref().map(|Extension(c)| c),
+    )
+    .await?;
+    Ok(Json(report))
 }
 
 async fn run_retention_policy(
@@ -3782,6 +4000,7 @@ async fn ingest_upload(
         }),
     );
     auto_enqueue_ups_after_ingest(&state, &report.study_uids).await;
+    maybe_spawn_auto_prefetch(&state, &report.study_uids);
     Ok(Json(report))
 }
 
@@ -3900,6 +4119,7 @@ async fn ingest_directory(
         }),
     );
     auto_enqueue_ups_after_ingest(&state, &report.study_uids).await;
+    maybe_spawn_auto_prefetch(&state, &report.study_uids);
     Ok(Json(report))
 }
 
@@ -4064,6 +4284,7 @@ async fn stow_studies(
         }),
     );
     auto_enqueue_ups_after_ingest(&state, &report.study_uids).await;
+    maybe_spawn_auto_prefetch(&state, &report.study_uids);
 
     let resp_json = serde_json::json!({
         "00081190": { "vr": "UR", "Value": report.study_uids.iter().map(|u| format!("/dicomweb/studies/{u}")).collect::<Vec<_>>() },
@@ -5492,6 +5713,32 @@ async fn auto_enqueue_ups_after_ingest(state: &AppState, study_uids: &[String]) 
             }
         }
     }
+}
+
+fn maybe_spawn_auto_prefetch(state: &AppState, study_uids: &[String]) {
+    if !state.config.prefetch.enabled || study_uids.is_empty() {
+        return;
+    }
+    let mut to_prefetch = Vec::new();
+    if let Ok(mut seen) = state.prefetched_study_uids.write() {
+        for uid in study_uids {
+            if seen.insert(uid.clone()) {
+                to_prefetch.push(uid.clone());
+            }
+        }
+    }
+    if to_prefetch.is_empty() {
+        return;
+    }
+    let state_clone = state.clone();
+    tokio::spawn(async move {
+        let req = PrefetchStudyRequest::default();
+        for uid in to_prefetch {
+            if let Err(err) = run_prefetch_for_study(&state_clone, &uid, &req, None).await {
+                tracing::warn!(error = %err, "auto prior-study prefetch failed");
+            }
+        }
+    });
 }
 
 fn parse_ups_filter_pairs(pairs: &[(String, String)]) -> Result<(UpsFilter, usize, usize), ApiError> {

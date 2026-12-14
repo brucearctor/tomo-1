@@ -29,6 +29,7 @@ pub const SUPPORTED_WEBHOOK_EVENTS: &[&str] = &[
     "inference.completed",
     "gsps.created",
     "sc.created",
+    "prefetch.completed",
     "webhook.test",
 ];
 

@@ -138,7 +138,8 @@ pub fn required_role_for_request(method: &Method, path: &str) -> Role {
                 || path.ends_with("/inference")
                 || (*method == Method::POST && path.ends_with("/presentation-states"))
                 || (*method == Method::POST && path.ends_with("/secondary-capture"))
-                || path.ends_with("/route")))
+                || path.ends_with("/route")
+                || path.ends_with("/prefetch")))
         || (*method == Method::POST && path == "/dicomweb/studies")
         || ((path == "/dicomweb/workitems"
             || path.starts_with("/dicomweb/workitems/")

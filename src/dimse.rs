@@ -2075,6 +2075,14 @@ async fn handle_c_find<W: AsyncWrite + Unpin>(
                         PrimitiveValue::from(st.modalities.join("\\")),
                     ));
                 }
+                if let Some(body_part) = st
+                    .series
+                    .iter()
+                    .find(|sr| !sr.body_part_examined.trim().is_empty())
+                    .map(|sr| sr.body_part_examined.trim())
+                {
+                    put_dimse_str(&mut obj, tags::BODY_PART_EXAMINED, VR::CS, body_part);
+                }
                 put_dimse_is(
                     &mut obj,
                     tags::NUMBER_OF_STUDY_RELATED_SERIES,
@@ -4078,17 +4086,14 @@ pub async fn send_c_store_part10_batch_to_destination(
     .await
 }
 
-/// Queries a DIMSE `C-FIND` SCP and returns the list of matched DICOM response datasets.
-pub async fn send_c_find(
-    addr: SocketAddr,
+fn build_single_sop_rq(
     calling_ae: &str,
     called_ae: &str,
     sop_class_uid: &str,
-    query: &InMemDicomObject,
-) -> Result<Vec<InMemDicomObject>, DimseError> {
+) -> Result<AssociateRq, DimseError> {
     let calling = validate_ae_title(calling_ae)?;
     let called = validate_ae_title(called_ae)?;
-    let rq = AssociateRq {
+    Ok(AssociateRq {
         protocol_version: 1,
         called_ae: called,
         calling_ae: calling,
@@ -4105,8 +4110,55 @@ pub async fn send_c_find(
         impl_class_uid: Some(IMPL_CLASS_UID.to_string()),
         impl_version_name: Some(IMPL_VERSION_NAME.to_string()),
         role_selections: Vec::new(),
-    };
-    let (mut stream, ac) = scu_open_association(addr, &rq).await?;
+    })
+}
+
+async fn resolve_destination_target_addr(
+    dest_spec: &str,
+    called_ae: &str,
+) -> Result<(SocketAddr, MoveDestinationTarget), DimseError> {
+    let target = parse_move_destination_uri(dest_spec)?;
+    let addr = tokio::net::lookup_host(target.address.clone())
+        .await?
+        .next()
+        .ok_or_else(|| {
+            DimseError::Protocol(format!(
+                "no socket addresses resolved for DIMSE destination {called_ae} ({})",
+                target.address
+            ))
+        })?;
+    Ok((addr, target))
+}
+
+fn build_outbound_client_tls(
+    target: &MoveDestinationTarget,
+    called_ae: &str,
+    outbound_tls: Option<&DimseOutboundTlsConfig>,
+) -> Result<DimseTlsClientConfig, DimseError> {
+    let tls_cfg = outbound_tls.ok_or_else(|| {
+        DimseError::Tls(format!(
+            "destination AE {called_ae} uses tls:// but outbound DIMSE TLS CA is not configured (set DIMSE_TLS_OUTBOUND_CA / --dimse-tls-outbound-ca)"
+        ))
+    })?;
+    let server_name = target.tls_server_name.clone().ok_or_else(|| {
+        DimseError::Tls(format!(
+            "missing TLS server name for DIMSE destination {called_ae}"
+        ))
+    })?;
+    Ok(DimseTlsClientConfig {
+        server_name,
+        ca_cert_path: tls_cfg.ca_cert_path.clone(),
+        client_cert_path: tls_cfg.client_cert_path.clone(),
+        client_key_path: tls_cfg.client_key_path.clone(),
+    })
+}
+
+async fn send_c_find_on_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    ac: &AssociateAc,
+    sop_class_uid: &str,
+    query: &InMemDicomObject,
+) -> Result<Vec<InMemDicomObject>, DimseError> {
     let accepted = ac
         .presentation_contexts
         .iter()
@@ -4176,6 +4228,40 @@ pub async fn send_c_find(
     write_pdu(&mut stream, PDU_RELEASE_RQ, &[0u8; 4]).await?;
     let _ = read_pdu(&mut stream, 1024).await?;
     Ok(matches)
+}
+
+/// Queries a DIMSE `C-FIND` SCP and returns the list of matched DICOM response datasets.
+pub async fn send_c_find(
+    addr: SocketAddr,
+    calling_ae: &str,
+    called_ae: &str,
+    sop_class_uid: &str,
+    query: &InMemDicomObject,
+) -> Result<Vec<InMemDicomObject>, DimseError> {
+    let rq = build_single_sop_rq(calling_ae, called_ae, sop_class_uid)?;
+    let (stream, ac) = scu_open_association(addr, &rq).await?;
+    send_c_find_on_stream(stream, &ac, sop_class_uid, query).await
+}
+
+/// Queries a destination (`host:port` or `tls://host:port[?sni=host]`) via DIMSE `C-FIND` and returns matched datasets.
+pub async fn send_c_find_to_destination(
+    dest_spec: &str,
+    calling_ae: &str,
+    called_ae: &str,
+    sop_class_uid: &str,
+    query: &InMemDicomObject,
+    outbound_tls: Option<&DimseOutboundTlsConfig>,
+) -> Result<Vec<InMemDicomObject>, DimseError> {
+    let (addr, target) = resolve_destination_target_addr(dest_spec, called_ae).await?;
+    let rq = build_single_sop_rq(calling_ae, called_ae, sop_class_uid)?;
+    if !target.use_tls {
+        let (stream, ac) = scu_open_association(addr, &rq).await?;
+        send_c_find_on_stream(stream, &ac, sop_class_uid, query).await
+    } else {
+        let client_cfg = build_outbound_client_tls(&target, called_ae, outbound_tls)?;
+        let (stream, ac) = scu_open_association_tls(addr, &client_cfg, &rq).await?;
+        send_c_find_on_stream(stream, &ac, sop_class_uid, query).await
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -4369,38 +4455,13 @@ pub struct CMoveResult {
     pub warning: u16,
 }
 
-/// Requests a DIMSE `C-MOVE` SCP to forward matching instances to `move_destination` over a separate `C-STORE` association.
-pub async fn send_c_move(
-    addr: SocketAddr,
-    calling_ae: &str,
-    called_ae: &str,
-    move_destination: &str,
+async fn send_c_move_on_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    ac: &AssociateAc,
+    dest: String,
     sop_class_uid: &str,
     query_pairs: &[(Tag, &str)],
 ) -> Result<CMoveResult, DimseError> {
-    let calling = validate_ae_title(calling_ae)?;
-    let called = validate_ae_title(called_ae)?;
-    let dest = validate_ae_title(move_destination)?;
-
-    let rq = AssociateRq {
-        protocol_version: 1,
-        called_ae: called,
-        calling_ae: calling,
-        application_context: APPLICATION_CONTEXT_UID.to_string(),
-        presentation_contexts: vec![ProposedContext {
-            id: 1,
-            abstract_syntax: sop_class_uid.to_string(),
-            transfer_syntaxes: vec![
-                "1.2.840.10008.1.2.1".to_string(),
-                "1.2.840.10008.1.2".to_string(),
-            ],
-        }],
-        max_pdu_length: 65_536,
-        impl_class_uid: Some(IMPL_CLASS_UID.to_string()),
-        impl_version_name: Some(IMPL_VERSION_NAME.to_string()),
-        role_selections: Vec::new(),
-    };
-    let (mut stream, ac) = scu_open_association(addr, &rq).await?;
     let accepted = ac
         .presentation_contexts
         .iter()
@@ -4491,6 +4552,44 @@ pub async fn send_c_move(
     write_pdu(&mut stream, PDU_RELEASE_RQ, &[0u8; 4]).await?;
     let _ = read_pdu(&mut stream, 1024).await?;
     Ok(result)
+}
+
+/// Requests a DIMSE `C-MOVE` SCP to forward matching instances to `move_destination` over a separate `C-STORE` association.
+pub async fn send_c_move(
+    addr: SocketAddr,
+    calling_ae: &str,
+    called_ae: &str,
+    move_destination: &str,
+    sop_class_uid: &str,
+    query_pairs: &[(Tag, &str)],
+) -> Result<CMoveResult, DimseError> {
+    let dest = validate_ae_title(move_destination)?;
+    let rq = build_single_sop_rq(calling_ae, called_ae, sop_class_uid)?;
+    let (stream, ac) = scu_open_association(addr, &rq).await?;
+    send_c_move_on_stream(stream, &ac, dest, sop_class_uid, query_pairs).await
+}
+
+/// Requests a destination (`host:port` or `tls://host:port[?sni=host]`) via DIMSE `C-MOVE` to push matching instances to `move_destination`.
+pub async fn send_c_move_to_destination(
+    dest_spec: &str,
+    calling_ae: &str,
+    called_ae: &str,
+    move_destination: &str,
+    sop_class_uid: &str,
+    query_pairs: &[(Tag, &str)],
+    outbound_tls: Option<&DimseOutboundTlsConfig>,
+) -> Result<CMoveResult, DimseError> {
+    let dest = validate_ae_title(move_destination)?;
+    let (addr, target) = resolve_destination_target_addr(dest_spec, called_ae).await?;
+    let rq = build_single_sop_rq(calling_ae, called_ae, sop_class_uid)?;
+    if !target.use_tls {
+        let (stream, ac) = scu_open_association(addr, &rq).await?;
+        send_c_move_on_stream(stream, &ac, dest, sop_class_uid, query_pairs).await
+    } else {
+        let client_cfg = build_outbound_client_tls(&target, called_ae, outbound_tls)?;
+        let (stream, ac) = scu_open_association_tls(addr, &client_cfg, &rq).await?;
+        send_c_move_on_stream(stream, &ac, dest, sop_class_uid, query_pairs).await
+    }
 }
 
 #[cfg(test)]

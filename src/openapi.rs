@@ -339,6 +339,13 @@ pub fn build_openapi_spec() -> Value {
     );
     add_path(
         &mut paths,
+        "/api/studies/{study}/prefetch",
+        json!({
+            "post": op("Query a configured peer PACS via DIMSE C-FIND and prefetch matching prior studies via C-MOVE into local Lance storage", "annotate", &["Studies"], None)
+        }),
+    );
+    add_path(
+        &mut paths,
         "/api/studies/{study}/series/{series}/nifti",
         json!({
             "get": op(

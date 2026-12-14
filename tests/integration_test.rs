@@ -11390,3 +11390,406 @@ async fn m05_oidc_tenant_claim_enforcement_allows_matching_and_rejects_mismatch(
 
     idp_task.abort();
 }
+
+#[tokio::test]
+async fn test_prior_study_prefetch_cfind_cmove_end_to_end() {
+    use bytes::Bytes;
+    use dicom_core::{DataElement, PrimitiveValue, VR};
+    use dicom_object::{FileMetaTableBuilder, InMemDicomObject};
+
+    fn make_study_part10(
+        study_uid: &str,
+        series_uid: &str,
+        sop_uid: &str,
+        patient_id: &str,
+        study_date: &str,
+        modality: &str,
+        body_part: &str,
+    ) -> Vec<u8> {
+        let mut obj = InMemDicomObject::new_empty();
+        let sop_class = if modality == "MR" {
+            "1.2.840.10008.5.1.4.1.1.4"
+        } else {
+            "1.2.840.10008.5.1.4.1.1.2"
+        };
+        obj.put_element(DataElement::new(
+            tags::SOP_CLASS_UID,
+            VR::UI,
+            PrimitiveValue::from(sop_class),
+        ));
+        obj.put_element(DataElement::new(
+            tags::SOP_INSTANCE_UID,
+            VR::UI,
+            PrimitiveValue::from(sop_uid),
+        ));
+        obj.put_element(DataElement::new(
+            tags::STUDY_INSTANCE_UID,
+            VR::UI,
+            PrimitiveValue::from(study_uid),
+        ));
+        obj.put_element(DataElement::new(
+            tags::SERIES_INSTANCE_UID,
+            VR::UI,
+            PrimitiveValue::from(series_uid),
+        ));
+        obj.put_element(DataElement::new(
+            tags::MODALITY,
+            VR::CS,
+            PrimitiveValue::from(modality),
+        ));
+        obj.put_element(DataElement::new(
+            tags::BODY_PART_EXAMINED,
+            VR::CS,
+            PrimitiveValue::from(body_part),
+        ));
+        obj.put_element(DataElement::new(
+            tags::PATIENT_ID,
+            VR::LO,
+            PrimitiveValue::from(patient_id),
+        ));
+        obj.put_element(DataElement::new(
+            tags::PATIENT_NAME,
+            VR::PN,
+            PrimitiveValue::from("PREFETCH^PATIENT"),
+        ));
+        obj.put_element(DataElement::new(
+            tags::STUDY_DATE,
+            VR::DA,
+            PrimitiveValue::from(study_date),
+        ));
+        obj.put_element(DataElement::new(
+            tags::SERIES_NUMBER,
+            VR::IS,
+            PrimitiveValue::from("1"),
+        ));
+        obj.put_element(DataElement::new(
+            tags::INSTANCE_NUMBER,
+            VR::IS,
+            PrimitiveValue::from("1"),
+        ));
+        obj.put_element(DataElement::new(tags::ROWS, VR::US, PrimitiveValue::from(8u16)));
+        obj.put_element(DataElement::new(
+            tags::COLUMNS,
+            VR::US,
+            PrimitiveValue::from(8u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::BITS_ALLOCATED,
+            VR::US,
+            PrimitiveValue::from(16u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::BITS_STORED,
+            VR::US,
+            PrimitiveValue::from(12u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::HIGH_BIT,
+            VR::US,
+            PrimitiveValue::from(11u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::PIXEL_REPRESENTATION,
+            VR::US,
+            PrimitiveValue::from(1u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::SAMPLES_PER_PIXEL,
+            VR::US,
+            PrimitiveValue::from(1u16),
+        ));
+        obj.put_element(DataElement::new(
+            tags::PHOTOMETRIC_INTERPRETATION,
+            VR::CS,
+            PrimitiveValue::from("MONOCHROME2"),
+        ));
+        obj.put_element(DataElement::new(
+            tags::PIXEL_DATA,
+            VR::OW,
+            PrimitiveValue::from(vec![42u8; 8 * 8 * 2]),
+        ));
+        let file_obj = obj
+            .with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax("1.2.840.10008.1.2.1")
+                    .media_storage_sop_class_uid(sop_class)
+                    .media_storage_sop_instance_uid(sop_uid),
+            )
+            .expect("part10 meta");
+        let mut out = Vec::new();
+        file_obj.write_all(&mut out).expect("write part10");
+        out
+    }
+
+    let remote_dir = TempDir::new().unwrap();
+    let local_dir = TempDir::new().unwrap();
+    let remote_store = Arc::new(DicomLanceStore::new(remote_dir.path()));
+    let local_store = Arc::new(DicomLanceStore::new(local_dir.path()));
+
+    let current_uid = "1.2.826.0.1.3680043.10.9900.100";
+    let prior_new_uid = "1.2.826.0.1.3680043.10.9900.200";
+    let prior_mid_uid = "1.2.826.0.1.3680043.10.9900.300";
+    let prior_old_uid = "1.2.826.0.1.3680043.10.9900.400";
+    let prior_mr_uid = "1.2.826.0.1.3680043.10.9900.500";
+
+    let current_dcm = make_study_part10(
+        current_uid,
+        "1.2.826.0.1.3680043.10.9900.100.1",
+        "1.2.826.0.1.3680043.10.9900.100.1.1",
+        "PAT-PREFETCH-1",
+        "20260601",
+        "CT",
+        "CHEST",
+    );
+    let prior_new_dcm = make_study_part10(
+        prior_new_uid,
+        "1.2.826.0.1.3680043.10.9900.200.1",
+        "1.2.826.0.1.3680043.10.9900.200.1.1",
+        "PAT-PREFETCH-1",
+        "20260401",
+        "CT",
+        "CHEST",
+    );
+    let prior_mid_dcm = make_study_part10(
+        prior_mid_uid,
+        "1.2.826.0.1.3680043.10.9900.300.1",
+        "1.2.826.0.1.3680043.10.9900.300.1.1",
+        "PAT-PREFETCH-1",
+        "20260115",
+        "CT",
+        "CHEST",
+    );
+    let prior_old_dcm = make_study_part10(
+        prior_old_uid,
+        "1.2.826.0.1.3680043.10.9900.400.1",
+        "1.2.826.0.1.3680043.10.9900.400.1.1",
+        "PAT-PREFETCH-1",
+        "20240101",
+        "CT",
+        "CHEST",
+    );
+    let prior_mr_dcm = make_study_part10(
+        prior_mr_uid,
+        "1.2.826.0.1.3680043.10.9900.500.1",
+        "1.2.826.0.1.3680043.10.9900.500.1.1",
+        "PAT-PREFETCH-1",
+        "20260501",
+        "MR",
+        "CHEST",
+    );
+
+    let remote_parsed = dicom_lance::dicom_ingest::parse_dicom_instances(&[
+        Bytes::from(current_dcm.clone()),
+        Bytes::from(prior_new_dcm),
+        Bytes::from(prior_mid_dcm),
+        Bytes::from(prior_old_dcm),
+        Bytes::from(prior_mr_dcm),
+    ])
+    .unwrap();
+    remote_store.ingest(&remote_parsed).await.unwrap();
+
+    let local_parsed =
+        dicom_lance::dicom_ingest::parse_dicom_instances(&[Bytes::from(current_dcm)]).unwrap();
+    local_store.ingest(&local_parsed).await.unwrap();
+
+    // Start local DIMSE SCP receiver (`LOCAL_AE`) to ingest C-STORE sub-ops from C-MOVE
+    let local_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local_addr = local_listener.local_addr().unwrap();
+    let (local_tx, local_rx) = tokio::sync::watch::channel(false);
+    let local_dimse_cfg = DimseConfig {
+        ae_title: "LOCAL_AE".to_string(),
+        strict_ae_title: true,
+        ..DimseConfig::default()
+    };
+    let local_handle = tokio::spawn(dicom_lance::dimse::serve_dimse_scp_with_shutdown(
+        local_listener,
+        Arc::clone(&local_store),
+        local_dimse_cfg,
+        Arc::new(AppMetrics::new()),
+        local_rx,
+    ));
+
+    // Start remote PACS DIMSE SCP (`REMOTE_AE`) configured to route C-MOVE to `LOCAL_AE`
+    let mut remote_dests = std::collections::BTreeMap::new();
+    remote_dests.insert("LOCAL_AE".to_string(), local_addr.to_string());
+    let remote_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let remote_addr = remote_listener.local_addr().unwrap();
+    let (remote_tx, remote_rx) = tokio::sync::watch::channel(false);
+    let remote_dimse_cfg = DimseConfig {
+        ae_title: "REMOTE_AE".to_string(),
+        strict_ae_title: true,
+        move_destinations: remote_dests,
+        ..DimseConfig::default()
+    };
+    let remote_handle = tokio::spawn(dicom_lance::dimse::serve_dimse_scp_with_shutdown(
+        remote_listener,
+        Arc::clone(&remote_store),
+        remote_dimse_cfg,
+        Arc::new(AppMetrics::new()),
+        remote_rx,
+    ));
+
+    let mut local_move_dests = std::collections::BTreeMap::new();
+    local_move_dests.insert("REMOTE_AE".to_string(), remote_addr.to_string());
+    let cfg = ServerConfig {
+        read_tokens: vec!["read-tok".to_string()],
+        annotate_tokens: vec!["ann-tok".to_string()],
+        dimse_ae_title: Some("LOCAL_AE".to_string()),
+        dimse_port: Some(local_addr.port()),
+        dimse_move_destinations: local_move_dests,
+        ..ServerConfig::default()
+    };
+    let app = build_router_with_config(Arc::clone(&local_store), None, cfg);
+
+    // 1. RBAC guard: Read token -> 403 Forbidden; OpenAPI advertises /api/studies/{study}/prefetch
+    let denied = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/studies/{current_uid}/prefetch"))
+                .header(header::AUTHORIZATION, "Bearer read-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"source_ae":"REMOTE_AE","dry_run":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+
+    let oapi_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/openapi.json")
+                .header(header::AUTHORIZATION, "Bearer read-tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(oapi_res.status(), StatusCode::OK);
+    let oapi_json: serde_json::Value =
+        serde_json::from_slice(&oapi_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(oapi_json["paths"]["/api/studies/{study}/prefetch"]["post"].is_object());
+
+    // 2. Dry-run selects newest 2 matching priors (excludes self, too-old 20240101, and MR) without moving
+    let dry_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/studies/{current_uid}/prefetch"))
+                .header(header::AUTHORIZATION, "Bearer ann-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"source_ae":"REMOTE_AE","max_priors":2,"dry_run":true}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dry_res.status(), StatusCode::OK);
+    let dry_json: serde_json::Value =
+        serde_json::from_slice(&dry_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(dry_json["dry_run"], true);
+    assert_eq!(
+        dry_json["selected_prior_uids"],
+        serde_json::json!([prior_new_uid, prior_mid_uid])
+    );
+    assert_eq!(dry_json["moved_priors"], serde_json::json!([]));
+    assert_eq!(
+        local_store
+            .query_series_rows(None, None, None)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 3. Live execution pulls the 2 missing priors via C-FIND -> C-MOVE -> C-STORE
+    let run_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/studies/{current_uid}/prefetch"))
+                .header(header::AUTHORIZATION, "Bearer ann-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"source_ae":"REMOTE_AE","max_priors":2}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(run_res.status(), StatusCode::OK);
+    let run_json: serde_json::Value =
+        serde_json::from_slice(&run_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(run_json["dry_run"], false);
+    assert_eq!(run_json["moved_priors"].as_array().unwrap().len(), 2);
+    assert_eq!(run_json["total_completed_subops"], 2);
+    assert_eq!(run_json["total_failed_subops"], 0);
+
+    let local_studies: std::collections::BTreeSet<String> = local_store
+        .query_series_rows(None, None, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.study_instance_uid)
+        .collect();
+    assert_eq!(local_studies.len(), 3);
+    assert!(local_studies.contains(current_uid));
+    assert!(local_studies.contains(prior_new_uid));
+    assert!(local_studies.contains(prior_mid_uid));
+
+    let metrics_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .header(header::AUTHORIZATION, "Bearer read-tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(metrics_res.status(), StatusCode::OK);
+    let metrics_text = String::from_utf8(
+        metrics_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(metrics_text.contains("dicom_lance_prefetch_priors_moved_total 2"));
+
+    // 4. Re-running reports both priors as already local with zero redundant C-MOVEs
+    let rerun_res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/studies/{current_uid}/prefetch"))
+                .header(header::AUTHORIZATION, "Bearer ann-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"source_ae":"REMOTE_AE","max_priors":2}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rerun_res.status(), StatusCode::OK);
+    let rerun_json: serde_json::Value =
+        serde_json::from_slice(&rerun_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        rerun_json["already_local_uids"],
+        serde_json::json!([prior_new_uid, prior_mid_uid])
+    );
+    assert_eq!(rerun_json["moved_priors"], serde_json::json!([]));
+    assert_eq!(rerun_json["total_completed_subops"], 0);
+
+    let _ = remote_tx.send(true);
+    let _ = local_tx.send(true);
+    let _ = remote_handle.await;
+    let _ = local_handle.await;
+}
