@@ -7,7 +7,7 @@ use std::sync::Arc;
 use arrow_array::builder::{FixedSizeListBuilder, Float32Builder, StringBuilder};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, Float64Type, Int32Type, Int64Type, UInt64Type};
-use arrow_array::{Array, Float32Array, RecordBatch, RecordBatchIterator, StringArray};
+use arrow_array::{Array, Float32Array, Float64Array, RecordBatch, RecordBatchIterator, StringArray};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use futures::TryStreamExt;
 use lance::dataset::builder::DatasetBuilder;
@@ -36,8 +36,8 @@ use crate::gsps::{parse_gsps_from_dicom_json, GspsSummary};
 use crate::nifti::NiftiSliceInput;
 use crate::part10::InstanceReconstructionInput;
 use crate::schema::{
-    build_frames_batch, build_series_batch, decode_cohort_tags, encode_cohort_tags, FrameRecord,
-    SchemaError, SeriesRecord, EMBEDDING_DIM,
+    build_frames_batch, build_series_batch, decode_cohort_tags, decode_uid_list,
+    encode_cohort_tags, FrameRecord, SchemaError, SeriesRecord, EMBEDDING_DIM,
 };
 use crate::seg::{parse_segmentation_from_dicom_json, SegmentationMetadata, SEGMENTATION_STORAGE_UID};
 
@@ -104,6 +104,23 @@ const SERIES_PROJECTION: &[&str] = &[
     "is_volumetric",
     "sr_text",
 ];
+
+const OPTIONAL_SERIES_UTF8_COLS: &[&str] = &[
+    "cohort_tags",
+    "study_time",
+    "institution_name",
+    "station_name",
+    "device_serial_number",
+    "manufacturer",
+    "manufacturer_model_name",
+    "scanner_software_version",
+    "protocol_name",
+    "convolution_kernel",
+    "reconstruction_method",
+    "referenced_series_uids",
+];
+
+const OPTIONAL_SERIES_F64_COLS: &[&str] = &["slice_thickness_mm", "ctdi_vol"];
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -252,7 +269,7 @@ pub enum SearchMode {
     Vector,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SeriesSummary {
     pub study_instance_uid: String,
     pub series_instance_uid: String,
@@ -280,6 +297,32 @@ pub struct SeriesSummary {
     pub cohort_tags: Vec<String>,
     pub thumbnail_url: Option<String>,
     pub score: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub study_time: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub institution_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub station_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_serial_number: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manufacturer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manufacturer_model_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scanner_software_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub convolution_kernel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconstruction_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice_thickness_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctdi_vol: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub referenced_series_uids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -917,21 +960,36 @@ impl DicomLanceStore {
         }
     }
 
-    async fn ensure_optional_utf8_column(
+    fn opt_utf8_cell(col: Option<&StringArray>, row: usize) -> Option<String> {
+        col.and_then(|c| (!c.is_null(row)).then(|| c.value(row).to_string()))
+    }
+
+    fn opt_f64_cell(
+        col: Option<&arrow_array::PrimitiveArray<Float64Type>>,
+        row: usize,
+    ) -> Option<f64> {
+        col.and_then(|c| (!c.is_null(row)).then(|| c.value(row)))
+    }
+
+    async fn ensure_optional_column(
         ds: &mut Dataset,
         col_name: &str,
+        data_type: DataType,
         anchor_column: &str,
     ) -> Result<(), StoreError> {
         if ds.schema().field(col_name).is_some() {
             return Ok(());
         }
-        let field = ArrowField::new(col_name, DataType::Utf8, true);
+        let field = ArrowField::new(col_name, data_type.clone(), true);
         let output_schema = Arc::new(ArrowSchema::new(vec![field]));
         let mapper_schema = Arc::clone(&output_schema);
         let udf = BatchUDF {
             mapper: Box::new(move |batch: &RecordBatch| {
-                let nulls = StringArray::new_null(batch.num_rows());
-                RecordBatch::try_new(Arc::clone(&mapper_schema), vec![Arc::new(nulls)])
+                let col: Arc<dyn Array> = match &data_type {
+                    DataType::Float64 => Arc::new(Float64Array::new_null(batch.num_rows())),
+                    _ => Arc::new(StringArray::new_null(batch.num_rows())),
+                };
+                RecordBatch::try_new(Arc::clone(&mapper_schema), vec![col])
                     .map_err(lance::Error::from)
             }),
             output_schema,
@@ -946,10 +1004,32 @@ impl DicomLanceStore {
         Ok(())
     }
 
+    async fn ensure_optional_utf8_column(
+        ds: &mut Dataset,
+        col_name: &str,
+        anchor_column: &str,
+    ) -> Result<(), StoreError> {
+        Self::ensure_optional_column(ds, col_name, DataType::Utf8, anchor_column).await
+    }
+
+    async fn ensure_optional_float64_column(
+        ds: &mut Dataset,
+        col_name: &str,
+        anchor_column: &str,
+    ) -> Result<(), StoreError> {
+        Self::ensure_optional_column(ds, col_name, DataType::Float64, anchor_column).await
+    }
+
     fn series_projection_for(ds: &Dataset) -> Vec<&'static str> {
         let mut proj = SERIES_PROJECTION.to_vec();
-        if ds.schema().field("cohort_tags").is_some() {
-            proj.push("cohort_tags");
+        let schema = ds.schema();
+        for &col in OPTIONAL_SERIES_UTF8_COLS
+            .iter()
+            .chain(OPTIONAL_SERIES_F64_COLS.iter())
+        {
+            if schema.field(col).is_some() {
+                proj.push(col);
+            }
         }
         proj
     }
@@ -970,8 +1050,12 @@ impl DicomLanceStore {
                     Self::ensure_optional_utf8_column(&mut dataset, "embedding_model", anchor)
                         .await?;
                     if uri == series_uri {
-                        Self::ensure_optional_utf8_column(&mut dataset, "cohort_tags", anchor)
-                            .await?;
+                        for &col in OPTIONAL_SERIES_UTF8_COLS {
+                            Self::ensure_optional_utf8_column(&mut dataset, col, anchor).await?;
+                        }
+                        for &col in OPTIONAL_SERIES_F64_COLS {
+                            Self::ensure_optional_float64_column(&mut dataset, col, anchor).await?;
+                        }
                     }
 
                     let mut builder = MergeInsertBuilder::try_new(Arc::new(dataset), keys)?;
@@ -1299,6 +1383,45 @@ impl DicomLanceStore {
             let tags_col = batch
                 .column_by_name("cohort_tags")
                 .map(|c| c.as_string::<i32>());
+            let study_time_col = batch
+                .column_by_name("study_time")
+                .map(|c| c.as_string::<i32>());
+            let institution_col = batch
+                .column_by_name("institution_name")
+                .map(|c| c.as_string::<i32>());
+            let station_col = batch
+                .column_by_name("station_name")
+                .map(|c| c.as_string::<i32>());
+            let serial_col = batch
+                .column_by_name("device_serial_number")
+                .map(|c| c.as_string::<i32>());
+            let mfr_col = batch
+                .column_by_name("manufacturer")
+                .map(|c| c.as_string::<i32>());
+            let model_col = batch
+                .column_by_name("manufacturer_model_name")
+                .map(|c| c.as_string::<i32>());
+            let sw_col = batch
+                .column_by_name("scanner_software_version")
+                .map(|c| c.as_string::<i32>());
+            let proto_col = batch
+                .column_by_name("protocol_name")
+                .map(|c| c.as_string::<i32>());
+            let kernel_col = batch
+                .column_by_name("convolution_kernel")
+                .map(|c| c.as_string::<i32>());
+            let recon_col = batch
+                .column_by_name("reconstruction_method")
+                .map(|c| c.as_string::<i32>());
+            let thickness_col = batch
+                .column_by_name("slice_thickness_mm")
+                .map(|c| c.as_primitive::<Float64Type>());
+            let ctdi_col = batch
+                .column_by_name("ctdi_vol")
+                .map(|c| c.as_primitive::<Float64Type>());
+            let ref_uids_col = batch
+                .column_by_name("referenced_series_uids")
+                .map(|c| c.as_string::<i32>());
             let scores = score_column
                 .and_then(|col| batch.column_by_name(col))
                 .map(|c| c.as_primitive::<Float32Type>());
@@ -1315,6 +1438,10 @@ impl DicomLanceStore {
                 let cohort_tags = tags_col
                     .and_then(|col| (!col.is_null(i)).then(|| col.value(i)))
                     .map(|raw| decode_cohort_tags(Some(raw)))
+                    .unwrap_or_default();
+                let referenced_series_uids = ref_uids_col
+                    .and_then(|col| (!col.is_null(i)).then(|| col.value(i)))
+                    .map(|raw| decode_uid_list(Some(raw)))
                     .unwrap_or_default();
                 let score = scores.map(|s| {
                     let raw = s.value(i);
@@ -1350,6 +1477,19 @@ impl DicomLanceStore {
                     cohort_tags,
                     thumbnail_url,
                     score,
+                    study_time: Self::opt_utf8_cell(study_time_col, i),
+                    institution_name: Self::opt_utf8_cell(institution_col, i),
+                    station_name: Self::opt_utf8_cell(station_col, i),
+                    device_serial_number: Self::opt_utf8_cell(serial_col, i),
+                    manufacturer: Self::opt_utf8_cell(mfr_col, i),
+                    manufacturer_model_name: Self::opt_utf8_cell(model_col, i),
+                    scanner_software_version: Self::opt_utf8_cell(sw_col, i),
+                    protocol_name: Self::opt_utf8_cell(proto_col, i),
+                    convolution_kernel: Self::opt_utf8_cell(kernel_col, i),
+                    reconstruction_method: Self::opt_utf8_cell(recon_col, i),
+                    slice_thickness_mm: Self::opt_f64_cell(thickness_col, i),
+                    ctdi_vol: Self::opt_f64_cell(ctdi_col, i),
+                    referenced_series_uids,
                 });
             }
         }
@@ -4673,6 +4813,7 @@ impl DicomLanceStore {
                     series_embedding: None,
                     thumbnail_png: None,
                     updated_at_micros: updated_ats.value(i),
+                    ..Default::default()
                 };
                 series_entries.push((rids.value(i), rec, existing_emb, existing_model));
             }

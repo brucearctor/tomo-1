@@ -354,6 +354,7 @@ fn generate_synthetic_study_pair(
             updated_at_micros: 1_764_180_000_000_000,
             embedding_model: None,
             cohort_tags: Vec::new(),
+            ..Default::default()
         },
         frames,
     };
@@ -389,6 +390,7 @@ fn generate_synthetic_study_pair(
             updated_at_micros: 1_764_180_000_000_000,
             embedding_model: None,
             cohort_tags: Vec::new(),
+            ..Default::default()
         },
         frames: Vec::new(),
     };
@@ -521,6 +523,7 @@ fn generate_multiframe_sop_series(
             updated_at_micros: 1_764_180_000_000_000,
             embedding_model: None,
             cohort_tags: Vec::new(),
+            ..Default::default()
         },
         frames,
     }

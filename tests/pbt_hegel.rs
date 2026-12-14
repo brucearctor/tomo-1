@@ -867,6 +867,7 @@ fn pbt_local_embedder_unit_norm_and_determinism() {
             updated_at_micros: 0,
             embedding_model: None,
             cohort_tags: Vec::new(),
+            ..Default::default()
         };
         let empty_s = rt.block_on(embedder.embed_series(&series, &[])).unwrap();
         assert_eq!(empty_s.len(), EMBEDDING_DIM as usize);
@@ -2274,6 +2275,7 @@ fn pbt_csv_rfc4180_escaping_and_cohort_export_invariants(tc: TestCase) {
             cohort_tags: vec!["baseline".to_string(), "cohort-a".to_string()],
             thumbnail_url: None,
             score: None,
+            ..Default::default()
         });
     }
 
@@ -3013,6 +3015,7 @@ fn pbt_retention_policy_cutoff_and_tag_protection_invariants(tc: TestCase) {
             cohort_tags: tags.iter().map(|s| s.to_string()).collect(),
             thumbnail_url: None,
             score: None,
+            ..Default::default()
         }],
     };
 
@@ -3520,6 +3523,7 @@ fn pbt_nifti_volume_and_seg_roundtrip(tc: TestCase) {
         cohort_tags: vec![],
         thumbnail_url: None,
         score: None,
+        ..Default::default()
     };
     let (seg_dcm, res) = build_dicom_seg_from_nifti_mask(
         &decoded_mask,
@@ -3650,6 +3654,7 @@ fn pbt_parquet_cohort_export_roundtrip(tc: TestCase) {
         cohort_tags: vec!["pbt".to_string()],
         thumbnail_url: None,
         score: None,
+        ..Default::default()
     }];
     let pq = format_series_cohort_parquet(&rows).unwrap();
     assert_eq!(&pq[..4], b"PAR1");
@@ -3728,6 +3733,7 @@ fn pbt_ai_inference_connected_component_and_radiomics_invariants(tc: TestCase) {
         cohort_tags: vec![],
         thumbnail_url: None,
         score: None,
+        ..Default::default()
     };
 
     let res = run_builtin_inference(
@@ -3812,6 +3818,7 @@ fn pbt_gsps_fhir_task_and_jpeg_transcode_invariants(tc: TestCase) {
         cohort_tags: vec![],
         thumbnail_url: None,
         score: None,
+        ..Default::default()
     };
 
     let gen = build_gsps_part10(
@@ -3964,6 +3971,7 @@ fn pbt_arrow_ipc_cohort_export_and_saved_sql_invariants(tc: TestCase) {
             cohort_tags: vec!["pbt".to_string()],
             thumbnail_url: None,
             score: None,
+            ..Default::default()
         });
     }
 

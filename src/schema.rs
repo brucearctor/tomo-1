@@ -35,6 +35,38 @@ pub fn decode_cohort_tags(raw: Option<&str>) -> Vec<String> {
     set.into_iter().collect()
 }
 
+/// Encodes UID lists into a pipe-delimited canonical string (`|uid1|uid2|`) sorted and deduplicated, preserving exact case.
+pub fn encode_uid_list(uids: &[String]) -> String {
+    let mut set = BTreeSet::new();
+    for uid in uids {
+        let trimmed = uid.trim();
+        if !trimmed.is_empty() {
+            set.insert(trimmed.to_string());
+        }
+    }
+    if set.is_empty() {
+        String::new()
+    } else {
+        let joined: Vec<&str> = set.iter().map(String::as_str).collect();
+        format!("|{}|", joined.join("|"))
+    }
+}
+
+/// Decodes persisted UID strings (pipe- or comma-delimited) into sorted, deduplicated UIDs while preserving exact case.
+pub fn decode_uid_list(raw: Option<&str>) -> Vec<String> {
+    let Some(text) = raw else {
+        return Vec::new();
+    };
+    let mut set = BTreeSet::new();
+    for part in text.split(['|', ',']) {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() {
+            set.insert(trimmed.to_string());
+        }
+    }
+    set.into_iter().collect()
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum SchemaError {
     #[error("arrow error: {0}")]
@@ -43,7 +75,7 @@ pub enum SchemaError {
     Lance(#[from] lance::Error),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SeriesRecord {
     pub study_instance_uid: String,
     pub series_instance_uid: String,
@@ -75,6 +107,32 @@ pub struct SeriesRecord {
     pub embedding_model: Option<String>,
     #[serde(default)]
     pub cohort_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub study_time: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub institution_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub station_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_serial_number: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manufacturer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manufacturer_model_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scanner_software_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub convolution_kernel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconstruction_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice_thickness_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctdi_vol: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub referenced_series_uids: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -150,6 +208,19 @@ pub fn dicom_series_schema() -> Arc<Schema> {
         Field::new("updated_at_micros", DataType::Int64, false),
         Field::new("embedding_model", DataType::Utf8, true),
         Field::new("cohort_tags", DataType::Utf8, true),
+        Field::new("study_time", DataType::Utf8, true),
+        Field::new("institution_name", DataType::Utf8, true),
+        Field::new("station_name", DataType::Utf8, true),
+        Field::new("device_serial_number", DataType::Utf8, true),
+        Field::new("manufacturer", DataType::Utf8, true),
+        Field::new("manufacturer_model_name", DataType::Utf8, true),
+        Field::new("scanner_software_version", DataType::Utf8, true),
+        Field::new("protocol_name", DataType::Utf8, true),
+        Field::new("convolution_kernel", DataType::Utf8, true),
+        Field::new("reconstruction_method", DataType::Utf8, true),
+        Field::new("slice_thickness_mm", DataType::Float64, true),
+        Field::new("ctdi_vol", DataType::Float64, true),
+        Field::new("referenced_series_uids", DataType::Utf8, true),
     ]))
 }
 
@@ -277,6 +348,35 @@ pub fn build_series_batch(series: &[SeriesRecord]) -> Result<RecordBatch, Schema
             Some(t.as_str())
         }
     }));
+    let study_times = StringArray::from_iter(series.iter().map(|s| s.study_time.as_deref()));
+    let institution_names =
+        StringArray::from_iter(series.iter().map(|s| s.institution_name.as_deref()));
+    let station_names = StringArray::from_iter(series.iter().map(|s| s.station_name.as_deref()));
+    let device_serial_numbers =
+        StringArray::from_iter(series.iter().map(|s| s.device_serial_number.as_deref()));
+    let manufacturers = StringArray::from_iter(series.iter().map(|s| s.manufacturer.as_deref()));
+    let manufacturer_model_names =
+        StringArray::from_iter(series.iter().map(|s| s.manufacturer_model_name.as_deref()));
+    let scanner_software_versions =
+        StringArray::from_iter(series.iter().map(|s| s.scanner_software_version.as_deref()));
+    let protocol_names = StringArray::from_iter(series.iter().map(|s| s.protocol_name.as_deref()));
+    let convolution_kernels =
+        StringArray::from_iter(series.iter().map(|s| s.convolution_kernel.as_deref()));
+    let reconstruction_methods =
+        StringArray::from_iter(series.iter().map(|s| s.reconstruction_method.as_deref()));
+    let slice_thickness_mms = Float64Array::from_iter(series.iter().map(|s| s.slice_thickness_mm));
+    let ctdi_vols = Float64Array::from_iter(series.iter().map(|s| s.ctdi_vol));
+    let encoded_ref_uids: Vec<String> = series
+        .iter()
+        .map(|s| encode_uid_list(&s.referenced_series_uids))
+        .collect();
+    let referenced_series_uids = StringArray::from_iter(encoded_ref_uids.iter().map(|u| {
+        if u.is_empty() {
+            None
+        } else {
+            Some(u.as_str())
+        }
+    }));
 
     Ok(RecordBatch::try_new(
         schema,
@@ -309,6 +409,19 @@ pub fn build_series_batch(series: &[SeriesRecord]) -> Result<RecordBatch, Schema
             Arc::new(updated_at),
             Arc::new(embedding_models),
             Arc::new(cohort_tags),
+            Arc::new(study_times),
+            Arc::new(institution_names),
+            Arc::new(station_names),
+            Arc::new(device_serial_numbers),
+            Arc::new(manufacturers),
+            Arc::new(manufacturer_model_names),
+            Arc::new(scanner_software_versions),
+            Arc::new(protocol_names),
+            Arc::new(convolution_kernels),
+            Arc::new(reconstruction_methods),
+            Arc::new(slice_thickness_mms),
+            Arc::new(ctdi_vols),
+            Arc::new(referenced_series_uids),
         ],
     )?)
 }

@@ -2656,6 +2656,7 @@ async fn streaming_multiframe_wado_rs_matches_individual_frames_byte_for_byte() 
                 updated_at_micros: 1_764_180_000_000_000,
                 embedding_model: None,
                 cohort_tags: Vec::new(),
+                ..Default::default()
             },
             frames: records,
         }])
@@ -2876,6 +2877,7 @@ async fn incremental_multi_batch_ingest_optimizes_indexes_and_preserves_knn() {
                 updated_at_micros: 1_764_180_000_000_000,
                 embedding_model: None,
                 cohort_tags: Vec::new(),
+                ..Default::default()
             },
             frames,
         }
@@ -10297,4 +10299,205 @@ async fn test_v017_arrow_ipc_export_and_saved_sql_queries() {
     assert!(openapi["paths"]["/api/sql/saved/{id}"].is_object());
 
     server_handle.abort();
+}
+
+#[tokio::test]
+async fn m01_legacy_v017_series_upgrade_read_and_ingest() {
+    use arrow_array::builder::{FixedSizeListBuilder, Float32Builder};
+    use arrow_array::{
+        BooleanArray, Float64Array, Int32Array, Int64Array, RecordBatch, RecordBatchIterator,
+        StringArray,
+    };
+    use arrow_schema::{DataType, Field, Schema};
+    use lance::Dataset;
+
+    let tmp = TempDir::new().unwrap();
+    let lance_dir = tmp.path().join("lance");
+    std::fs::create_dir_all(&lance_dir).unwrap();
+    let series_uri = lance_dir.join("dicom_series.lance").to_string_lossy().to_string();
+
+    // 1. Seed a legacy v0.17 dicom_series.lance dataset omitting the 13 M0.1 columns
+    let v017_schema = Arc::new(Schema::new(vec![
+        Field::new("study_instance_uid", DataType::Utf8, false),
+        Field::new("series_instance_uid", DataType::Utf8, false),
+        Field::new("patient_id", DataType::Utf8, false),
+        Field::new("patient_name", DataType::Utf8, false),
+        Field::new("accession_number", DataType::Utf8, false),
+        Field::new("study_date", DataType::Utf8, false),
+        Field::new("study_description", DataType::Utf8, false),
+        Field::new("modality", DataType::Utf8, false),
+        Field::new("body_part_examined", DataType::Utf8, false),
+        Field::new("series_number", DataType::Int32, false),
+        Field::new("series_description", DataType::Utf8, false),
+        Field::new("instance_count", DataType::Int32, false),
+        Field::new("frame_count", DataType::Int32, false),
+        Field::new("rows", DataType::Int32, false),
+        Field::new("columns", DataType::Int32, false),
+        Field::new("spacing_x_mm", DataType::Float64, false),
+        Field::new("spacing_y_mm", DataType::Float64, false),
+        Field::new("spacing_z_mm", DataType::Float64, false),
+        Field::new("window_center_default", DataType::Float64, false),
+        Field::new("window_width_default", DataType::Float64, false),
+        Field::new("is_volumetric", DataType::Boolean, false),
+        Field::new("sr_text", DataType::Utf8, false),
+        Field::new("searchable_text", DataType::Utf8, false),
+        Field::new(
+            "series_embedding",
+            DataType::FixedSizeList(
+                Arc::new(Field::new("item", DataType::Float32, true)),
+                EMBEDDING_DIM,
+            ),
+            true,
+        ),
+        Field::new("thumbnail_png", DataType::Binary, true),
+        Field::new("updated_at_micros", DataType::Int64, false),
+        Field::new("embedding_model", DataType::Utf8, true),
+        Field::new("cohort_tags", DataType::Utf8, true),
+    ]));
+
+    let mut emb_builder = FixedSizeListBuilder::new(Float32Builder::new(), EMBEDDING_DIM);
+    for _ in 0..EMBEDDING_DIM {
+        emb_builder.values().append_value(0.0);
+    }
+    emb_builder.append(true);
+
+    let legacy_batch = RecordBatch::try_new(
+        Arc::clone(&v017_schema),
+        vec![
+            Arc::new(StringArray::from(vec!["1.2.840.9999.1"])),
+            Arc::new(StringArray::from(vec!["1.2.840.9999.1.1"])),
+            Arc::new(StringArray::from(vec!["PAT-V017"])),
+            Arc::new(StringArray::from(vec!["Legacy^Patient"])),
+            Arc::new(StringArray::from(vec!["ACC-V017"])),
+            Arc::new(StringArray::from(vec!["20261201"])),
+            Arc::new(StringArray::from(vec!["Legacy Study"])),
+            Arc::new(StringArray::from(vec!["CT"])),
+            Arc::new(StringArray::from(vec!["HEAD"])),
+            Arc::new(Int32Array::from(vec![1])),
+            Arc::new(StringArray::from(vec!["Legacy CT"])),
+            Arc::new(Int32Array::from(vec![1])),
+            Arc::new(Int32Array::from(vec![0])),
+            Arc::new(Int32Array::from(vec![0])),
+            Arc::new(Int32Array::from(vec![0])),
+            Arc::new(Float64Array::from(vec![1.0])),
+            Arc::new(Float64Array::from(vec![1.0])),
+            Arc::new(Float64Array::from(vec![1.0])),
+            Arc::new(Float64Array::from(vec![40.0])),
+            Arc::new(Float64Array::from(vec![400.0])),
+            Arc::new(BooleanArray::from(vec![false])),
+            Arc::new(StringArray::from(vec![""])),
+            Arc::new(StringArray::from(vec!["PAT-V017 Legacy Study"])),
+            Arc::new(emb_builder.finish()),
+            Arc::new(arrow_array::BinaryArray::from_opt_vec(vec![None])),
+            Arc::new(Int64Array::from(vec![1_764_180_000_000_000])),
+            Arc::new(StringArray::from(vec![Some("legacy-model")])),
+            Arc::new(StringArray::from(vec![Some("|v017|")])),
+        ],
+    )
+    .unwrap();
+
+    Dataset::write(
+        RecordBatchIterator::new(vec![Ok(legacy_batch)].into_iter(), v017_schema),
+        &series_uri,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // 2. Verify reading legacy v0.17 dataset returns None / empty Vec for the 13 new columns
+    let store = DicomLanceStore::new(tmp.path());
+    let legacy_summary = store
+        .get_series_summary("1.2.840.9999.1", "1.2.840.9999.1.1")
+        .await
+        .unwrap()
+        .expect("legacy series readable");
+    assert_eq!(legacy_summary.patient_id, "PAT-V017");
+    assert_eq!(legacy_summary.cohort_tags, vec!["v017"]);
+    assert!(legacy_summary.convolution_kernel.is_none());
+    assert!(legacy_summary.slice_thickness_mm.is_none());
+    assert!(legacy_summary.ctdi_vol.is_none());
+    assert!(legacy_summary.referenced_series_uids.is_empty());
+
+    // 3. Ingest a v0.18 series + SR into the legacy dataset -> verify add_columns evolves schema cleanly
+    let new_ct = IngestedSeries {
+        series: SeriesRecord {
+            study_instance_uid: "1.2.840.9999.2".to_string(),
+            series_instance_uid: "1.2.840.9999.2.1".to_string(),
+            patient_id: "PAT-V018".to_string(),
+            patient_name: "Tomo^Patient".to_string(),
+            accession_number: "ACC-V018".to_string(),
+            study_date: "20261213".to_string(),
+            study_description: "CT Head".to_string(),
+            modality: "CT".to_string(),
+            body_part_examined: "HEAD".to_string(),
+            series_number: 2,
+            series_description: "Thin Bone".to_string(),
+            instance_count: 1,
+            frame_count: 0,
+            rows: 0,
+            columns: 0,
+            spacing_x_mm: 1.0,
+            spacing_y_mm: 1.0,
+            spacing_z_mm: 0.625,
+            window_center_default: 40.0,
+            window_width_default: 400.0,
+            is_volumetric: false,
+            sr_text: String::new(),
+            searchable_text: "PAT-V018 Thin Bone CT".to_string(),
+            series_embedding: None,
+            thumbnail_png: None,
+            updated_at_micros: 1_765_600_000_000_000,
+            embedding_model: None,
+            cohort_tags: Vec::new(),
+            study_time: Some("103015".to_string()),
+            institution_name: Some("General Hospital".to_string()),
+            station_name: Some("ED_CT3".to_string()),
+            device_serial_number: Some("SN-CT3".to_string()),
+            manufacturer: Some("GE".to_string()),
+            manufacturer_model_name: Some("Apex".to_string()),
+            scanner_software_version: Some("v2.1".to_string()),
+            protocol_name: Some("STROKE HEAD".to_string()),
+            convolution_kernel: Some("BONE".to_string()),
+            reconstruction_method: Some("DLIR".to_string()),
+            slice_thickness_mm: Some(0.625),
+            ctdi_vol: Some(41.2),
+            referenced_series_uids: vec!["1.2.840.9999.2.9".to_string()],
+        },
+        frames: Vec::new(),
+    };
+
+    store.ingest(&[new_ct]).await.expect("ingest v0.18 into upgraded v0.17 store");
+
+    let legacy_after = store
+        .get_series_summary("1.2.840.9999.1", "1.2.840.9999.1.1")
+        .await
+        .unwrap()
+        .expect("legacy series preserved");
+    assert!(legacy_after.convolution_kernel.is_none());
+    assert!(legacy_after.slice_thickness_mm.is_none());
+
+    let new_after = store
+        .get_series_summary("1.2.840.9999.2", "1.2.840.9999.2.1")
+        .await
+        .unwrap()
+        .expect("new v0.18 series stored");
+    assert_eq!(new_after.station_name.as_deref(), Some("ED_CT3"));
+    assert_eq!(new_after.convolution_kernel.as_deref(), Some("BONE"));
+    assert_eq!(new_after.slice_thickness_mm, Some(0.625));
+    assert_eq!(new_after.ctdi_vol, Some(41.2));
+    assert_eq!(new_after.referenced_series_uids, vec!["1.2.840.9999.2.9"]);
+
+    // Verify QIDO-RS JSON projects populated acquisition attributes
+    let studies = store
+        .search_series_with_mode(None, None, Some("PAT-V018"), 10, SearchMode::default())
+        .await
+        .unwrap();
+    let include = dicom_lance::qido::IncludeFields::default();
+    let study_qido = dicom_lance::qido::format_study_qido_json(&studies[0], &include);
+    assert_eq!(study_qido["00080030"]["Value"][0], "103015");
+    assert_eq!(study_qido["00080080"]["Value"][0], "General Hospital");
+    let series_qido = dicom_lance::qido::format_series_qido_json(&new_after, &include);
+    assert_eq!(series_qido["00081010"]["Value"][0], "ED_CT3");
+    assert_eq!(series_qido["00181210"]["Value"][0], "BONE");
+    assert_eq!(series_qido["00180050"]["Value"][0], "0.625");
 }

@@ -793,6 +793,7 @@ mod tests {
                     cohort_tags: vec![],
                     thumbnail_url: None,
                     score: None,
+                    ..Default::default()
                 },
                 SeriesSummary {
                     study_instance_uid: "1.2.826.0.1.3680043.10.5432.1001".to_string(),
@@ -820,6 +821,7 @@ mod tests {
                     cohort_tags: vec![],
                     thumbnail_url: None,
                     score: None,
+                    ..Default::default()
                 },
             ],
         }

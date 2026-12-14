@@ -486,6 +486,22 @@ pub fn format_study_qido_json(s: &StudySummary, include: &IncludeFields) -> serd
         "00081190".to_string(),
         json!({ "vr": "UR", "Value": [retrieve_url] }),
     );
+    if let Some(study_time) = s.series.iter().find_map(|ser| ser.study_time.as_deref()) {
+        map.insert(
+            "00080030".to_string(),
+            json!({ "vr": "TM", "Value": [study_time] }),
+        );
+    }
+    if let Some(inst_name) = s
+        .series
+        .iter()
+        .find_map(|ser| ser.institution_name.as_deref())
+    {
+        map.insert(
+            "00080080".to_string(),
+            json!({ "vr": "LO", "Value": [inst_name] }),
+        );
+    }
     let _ = include;
     serde_json::Value::Object(map)
 }
@@ -556,6 +572,42 @@ pub fn format_series_qido_json(ser: &SeriesSummary, include: &IncludeFields) -> 
         map.insert(
             "00080050".to_string(),
             json!({ "vr": "SH", "Value": [ser.accession_number] }),
+        );
+    }
+    if let Some(ref station) = ser.station_name {
+        map.insert(
+            "00081010".to_string(),
+            json!({ "vr": "SH", "Value": [station] }),
+        );
+    }
+    if let Some(ref mfr) = ser.manufacturer {
+        map.insert(
+            "00080070".to_string(),
+            json!({ "vr": "LO", "Value": [mfr] }),
+        );
+    }
+    if let Some(ref model) = ser.manufacturer_model_name {
+        map.insert(
+            "00081090".to_string(),
+            json!({ "vr": "LO", "Value": [model] }),
+        );
+    }
+    if let Some(ref proto) = ser.protocol_name {
+        map.insert(
+            "00181030".to_string(),
+            json!({ "vr": "LO", "Value": [proto] }),
+        );
+    }
+    if let Some(ref kernel) = ser.convolution_kernel {
+        map.insert(
+            "00181210".to_string(),
+            json!({ "vr": "SH", "Value": [kernel] }),
+        );
+    }
+    if let Some(thickness) = ser.slice_thickness_mm {
+        map.insert(
+            "00180050".to_string(),
+            json!({ "vr": "DS", "Value": [thickness.to_string()] }),
         );
     }
     serde_json::Value::Object(map)

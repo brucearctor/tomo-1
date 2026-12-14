@@ -703,6 +703,7 @@ mod tests {
             cohort_tags: vec![],
             thumbnail_url: None,
             score: None,
+            ..Default::default()
         }
     }
 

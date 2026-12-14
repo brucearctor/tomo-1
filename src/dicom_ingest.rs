@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -331,6 +331,19 @@ struct ParsedInstance {
     body_part_examined: String,
     series_number: i32,
     series_description: String,
+    study_time: Option<String>,
+    institution_name: Option<String>,
+    station_name: Option<String>,
+    device_serial_number: Option<String>,
+    manufacturer: Option<String>,
+    manufacturer_model_name: Option<String>,
+    scanner_software_version: Option<String>,
+    protocol_name: Option<String>,
+    convolution_kernel: Option<String>,
+    reconstruction_method: Option<String>,
+    slice_thickness_mm: Option<f64>,
+    ctdi_vol: Option<f64>,
+    referenced_series_uids: Vec<String>,
     sr_text: String,
     frames: Vec<FrameRecord>,
 }
@@ -345,6 +358,9 @@ struct FunctionalGroupAttrs {
     window_width: Option<f64>,
     rescale_slope: Option<f64>,
     rescale_intercept: Option<f64>,
+    convolution_kernel: Option<String>,
+    reconstruction_method: Option<String>,
+    ctdi_vol: Option<f64>,
 }
 
 fn seq_items(obj: &InMemDicomObject, tag: Tag) -> Option<&[InMemDicomObject]> {
@@ -399,6 +415,15 @@ fn extract_functional_group(fg: &InMemDicomObject) -> FunctionalGroupAttrs {
         attrs.rescale_intercept = opt_f64_first(xf, tags::RESCALE_INTERCEPT);
     }
 
+    if let Some(ct_recon) = first_seq_item(fg, Tag(0x0018, 0x9314)) {
+        attrs.convolution_kernel = opt_str(ct_recon, Tag(0x0018, 0x1210));
+        attrs.reconstruction_method = opt_str(ct_recon, Tag(0x0018, 0x9315));
+    }
+
+    if let Some(ct_exp) = first_seq_item(fg, Tag(0x0018, 0x9321)) {
+        attrs.ctdi_vol = opt_f64_first(ct_exp, Tag(0x0018, 0x9345));
+    }
+
     attrs
 }
 
@@ -416,7 +441,39 @@ fn merge_functional_group(
         window_width: pf.window_width.or(shared.window_width),
         rescale_slope: pf.rescale_slope.or(shared.rescale_slope),
         rescale_intercept: pf.rescale_intercept.or(shared.rescale_intercept),
+        convolution_kernel: pf
+            .convolution_kernel
+            .or_else(|| shared.convolution_kernel.clone()),
+        reconstruction_method: pf
+            .reconstruction_method
+            .or_else(|| shared.reconstruction_method.clone()),
+        ctdi_vol: pf.ctdi_vol.or(shared.ctdi_vol),
     }
+}
+
+fn collect_series_uids_from_seq(obj: &InMemDicomObject, seq_tag: Tag, out: &mut BTreeSet<String>) {
+    if let Some(items) = seq_items(obj, seq_tag) {
+        for item in items {
+            if let Some(uid) = opt_str(item, tags::SERIES_INSTANCE_UID) {
+                out.insert(uid);
+            }
+        }
+    }
+}
+
+/// Extracts unique referenced `SeriesInstanceUID (0020,000E)` values from top-level
+/// `ReferencedSeriesSequence (0008,1115)` and SR evidence sequences (`0040,A375` / `0040,A385`).
+fn extract_referenced_series_uids(ds: &InMemDicomObject) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    collect_series_uids_from_seq(ds, Tag(0x0008, 0x1115), &mut set);
+    for evidence_tag in [Tag(0x0040, 0xA375), Tag(0x0040, 0xA385)] {
+        if let Some(evidence_items) = seq_items(ds, evidence_tag) {
+            for ev in evidence_items {
+                collect_series_uids_from_seq(ev, Tag(0x0008, 0x1115), &mut set);
+            }
+        }
+    }
+    set.into_iter().collect()
 }
 
 fn build_header_json(
@@ -616,6 +673,39 @@ fn parse_single_dicom(bytes: &[u8], deid: Option<&DeidConfig>) -> Result<ParsedI
         opt_str(ds, tags::SERIES_DESCRIPTION).unwrap_or_else(|| format!("{modality} Series"));
     let instance_number = opt_i32(ds, tags::INSTANCE_NUMBER).unwrap_or(1);
 
+    let shared_fg = first_seq_item(ds, tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE)
+        .map(extract_functional_group)
+        .unwrap_or_default();
+    let per_frame_fgs = seq_items(ds, tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE);
+    let first_per_frame_fg = per_frame_fgs
+        .and_then(|items| items.first())
+        .map(extract_functional_group)
+        .unwrap_or_default();
+
+    let study_time = opt_str(ds, tags::STUDY_TIME);
+    let institution_name = opt_str(ds, Tag(0x0008, 0x0080));
+    let station_name = opt_str(ds, Tag(0x0008, 0x1010));
+    let device_serial_number = opt_str(ds, Tag(0x0018, 0x1000));
+    let manufacturer = opt_str(ds, Tag(0x0008, 0x0070));
+    let manufacturer_model_name = opt_str(ds, Tag(0x0008, 0x1090));
+    let scanner_software_version = opt_str(ds, Tag(0x0018, 0x1020));
+    let protocol_name = opt_str(ds, Tag(0x0018, 0x1030));
+    let convolution_kernel = opt_str(ds, Tag(0x0018, 0x1210))
+        .or_else(|| shared_fg.convolution_kernel.clone())
+        .or_else(|| first_per_frame_fg.convolution_kernel.clone());
+    let reconstruction_method = opt_str(ds, Tag(0x0018, 0x9315))
+        .or_else(|| shared_fg.reconstruction_method.clone())
+        .or_else(|| first_per_frame_fg.reconstruction_method.clone());
+    let slice_thickness_mm = opt_f64_first(ds, tags::SLICE_THICKNESS)
+        .or(shared_fg.slice_thickness)
+        .or(first_per_frame_fg.slice_thickness)
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let ctdi_vol = opt_f64_first(ds, Tag(0x0018, 0x9345))
+        .or(shared_fg.ctdi_vol)
+        .or(first_per_frame_fg.ctdi_vol)
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let referenced_series_uids = extract_referenced_series_uids(ds);
+
     let is_seg = modality == "SEG" || sop_class_uid == SEGMENTATION_STORAGE_UID;
     let is_pr = modality == "PR" || sop_class_uid == GSPS_SOP_CLASS_UID;
 
@@ -668,11 +758,6 @@ fn parse_single_dicom(bytes: &[u8], deid: Option<&DeidConfig>) -> Result<ParsedI
         let top_iop_vec = opt_f64_vec(ds, tags::IMAGE_ORIENTATION_PATIENT);
         let top_slice_location = opt_f64_first(ds, tags::SLICE_LOCATION);
         let top_ipp_vec = opt_f64_vec(ds, tags::IMAGE_POSITION_PATIENT);
-
-        let shared_fg = first_seq_item(ds, tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE)
-            .map(extract_functional_group)
-            .unwrap_or_default();
-        let per_frame_fgs = seq_items(ds, tags::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE);
 
         let default_wc = if is_seg { 128.0 } else { 40.0 };
         let default_ww = if is_seg { 255.0 } else { 400.0 };
@@ -780,6 +865,19 @@ fn parse_single_dicom(bytes: &[u8], deid: Option<&DeidConfig>) -> Result<ParsedI
         body_part_examined,
         series_number,
         series_description,
+        study_time,
+        institution_name,
+        station_name,
+        device_serial_number,
+        manufacturer,
+        manufacturer_model_name,
+        scanner_software_version,
+        protocol_name,
+        convolution_kernel,
+        reconstruction_method,
+        slice_thickness_mm,
+        ctdi_vol,
+        referenced_series_uids,
         sr_text,
         frames,
     })
@@ -826,6 +924,32 @@ pub fn parse_dicom_instances_with_deid(
         let body_part_examined = first.body_part_examined.clone();
         let series_number = first.series_number;
         let series_description = first.series_description.clone();
+        let study_time = instances.iter().find_map(|i| i.study_time.clone());
+        let institution_name = instances.iter().find_map(|i| i.institution_name.clone());
+        let station_name = instances.iter().find_map(|i| i.station_name.clone());
+        let device_serial_number = instances
+            .iter()
+            .find_map(|i| i.device_serial_number.clone());
+        let manufacturer = instances.iter().find_map(|i| i.manufacturer.clone());
+        let manufacturer_model_name = instances
+            .iter()
+            .find_map(|i| i.manufacturer_model_name.clone());
+        let scanner_software_version = instances
+            .iter()
+            .find_map(|i| i.scanner_software_version.clone());
+        let protocol_name = instances.iter().find_map(|i| i.protocol_name.clone());
+        let convolution_kernel = instances.iter().find_map(|i| i.convolution_kernel.clone());
+        let reconstruction_method = instances
+            .iter()
+            .find_map(|i| i.reconstruction_method.clone());
+        let slice_thickness_mm = instances.iter().find_map(|i| i.slice_thickness_mm);
+        let ctdi_vol = instances.iter().find_map(|i| i.ctdi_vol);
+        let referenced_series_uids: Vec<String> = instances
+            .iter()
+            .flat_map(|i| i.referenced_series_uids.iter().cloned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
 
         let sr_parts: Vec<String> = instances
             .iter()
@@ -947,6 +1071,19 @@ pub fn parse_dicom_instances_with_deid(
                 updated_at_micros: updated_at,
                 embedding_model: None,
                 cohort_tags: Vec::new(),
+                study_time,
+                institution_name,
+                station_name,
+                device_serial_number,
+                manufacturer,
+                manufacturer_model_name,
+                scanner_software_version,
+                protocol_name,
+                convolution_kernel,
+                reconstruction_method,
+                slice_thickness_mm,
+                ctdi_vol,
+                referenced_series_uids,
             },
             frames,
         });
@@ -1065,5 +1202,195 @@ pub fn decode_query_image_to_frame(bytes: &[u8]) -> Result<DecodedQueryImage, St
         }
         Err(_) => decode_dicom_query_frame(bytes)
             .map_err(|_| "unsupported or corrupt image/DICOM upload".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dicom_core::value::DataSetSequence;
+    use dicom_core::{DataElement, Length, PrimitiveValue, VR};
+    use dicom_dictionary_std::uids;
+    use dicom_object::FileMetaTableBuilder;
+
+    use super::*;
+
+    fn put_str(obj: &mut InMemDicomObject, tag: Tag, vr: VR, val: &str) {
+        obj.put_element(DataElement::new(tag, vr, PrimitiveValue::from(val)));
+    }
+
+    fn put_f64(obj: &mut InMemDicomObject, tag: Tag, vr: VR, val: f64) {
+        obj.put_element(DataElement::new(tag, vr, PrimitiveValue::from(val)));
+    }
+
+    fn write_part10(obj: InMemDicomObject, sop_class: &str, sop_uid: &str) -> Bytes {
+        let file_obj = obj
+            .with_meta(
+                FileMetaTableBuilder::new()
+                    .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
+                    .media_storage_sop_class_uid(sop_class)
+                    .media_storage_sop_instance_uid(sop_uid),
+            )
+            .expect("assemble part10 meta");
+        let mut out = Vec::new();
+        file_obj.write_all(&mut out).expect("serialize part10");
+        Bytes::from(out)
+    }
+
+    #[test]
+    fn extracts_standard_ct_acquisition_tags() {
+        let mut ds = InMemDicomObject::new_empty();
+        put_str(&mut ds, tags::STUDY_INSTANCE_UID, VR::UI, "1.2.840.1000.1");
+        put_str(&mut ds, tags::SERIES_INSTANCE_UID, VR::UI, "1.2.840.1000.1.1");
+        put_str(&mut ds, tags::SOP_INSTANCE_UID, VR::UI, "1.2.840.1000.1.1.1");
+        put_str(&mut ds, tags::SOP_CLASS_UID, VR::UI, uids::CT_IMAGE_STORAGE);
+        put_str(&mut ds, tags::MODALITY, VR::CS, "CT");
+        put_str(&mut ds, tags::STUDY_TIME, VR::TM, "081530.250");
+        put_str(&mut ds, Tag(0x0008, 0x0080), VR::LO, "Main Campus Imaging");
+        put_str(&mut ds, Tag(0x0008, 0x1010), VR::SH, "MAIN_CT2");
+        put_str(&mut ds, Tag(0x0018, 0x1000), VR::LO, "SN-CT2-8842");
+        put_str(&mut ds, Tag(0x0008, 0x0070), VR::LO, "GE MEDICAL SYSTEMS");
+        put_str(&mut ds, Tag(0x0008, 0x1090), VR::LO, "Revolution EVO");
+        put_str(&mut ds, Tag(0x0018, 0x1020), VR::LO, "24HW31.5");
+        put_str(&mut ds, Tag(0x0018, 0x1030), VR::LO, "HEAD STD LOW DOSE");
+        put_str(&mut ds, Tag(0x0018, 0x1210), VR::SH, "BONEPLUS");
+        put_str(&mut ds, Tag(0x0018, 0x9315), VR::CS, "DLIR_HIGH");
+        put_str(&mut ds, tags::SLICE_THICKNESS, VR::DS, "0.625");
+        put_f64(&mut ds, Tag(0x0018, 0x9345), VR::FD, 38.4);
+
+        let raw = write_part10(ds, uids::CT_IMAGE_STORAGE, "1.2.840.1000.1.1.1");
+        let parsed = parse_dicom_instances(&[raw]).expect("parse standard CT headers");
+        assert_eq!(parsed.len(), 1);
+        let rec = &parsed[0].series;
+        assert_eq!(rec.study_time.as_deref(), Some("081530.250"));
+        assert_eq!(rec.institution_name.as_deref(), Some("Main Campus Imaging"));
+        assert_eq!(rec.station_name.as_deref(), Some("MAIN_CT2"));
+        assert_eq!(rec.device_serial_number.as_deref(), Some("SN-CT2-8842"));
+        assert_eq!(rec.manufacturer.as_deref(), Some("GE MEDICAL SYSTEMS"));
+        assert_eq!(rec.manufacturer_model_name.as_deref(), Some("Revolution EVO"));
+        assert_eq!(rec.scanner_software_version.as_deref(), Some("24HW31.5"));
+        assert_eq!(rec.protocol_name.as_deref(), Some("HEAD STD LOW DOSE"));
+        assert_eq!(rec.convolution_kernel.as_deref(), Some("BONEPLUS"));
+        assert_eq!(rec.reconstruction_method.as_deref(), Some("DLIR_HIGH"));
+        assert_eq!(rec.slice_thickness_mm, Some(0.625));
+        assert_eq!(rec.ctdi_vol, Some(38.4));
+        assert!(rec.referenced_series_uids.is_empty());
+    }
+
+    #[test]
+    fn extracts_enhanced_ct_and_dbt_functional_group_tags() {
+        let mut pixel_measures = InMemDicomObject::new_empty();
+        put_str(&mut pixel_measures, tags::SLICE_THICKNESS, VR::DS, "1.0");
+
+        let mut ct_recon = InMemDicomObject::new_empty();
+        put_str(&mut ct_recon, Tag(0x0018, 0x1210), VR::SH, "STANDARD");
+        put_str(&mut ct_recon, Tag(0x0018, 0x9315), VR::CS, "ITERATIVE");
+
+        let mut ct_exposure = InMemDicomObject::new_empty();
+        put_f64(&mut ct_exposure, Tag(0x0018, 0x9345), VR::FD, 14.25);
+
+        let mut shared_fg_item = InMemDicomObject::new_empty();
+        shared_fg_item.put_element(DataElement::new(
+            tags::PIXEL_MEASURES_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::new(vec![pixel_measures], Length::UNDEFINED),
+        ));
+        shared_fg_item.put_element(DataElement::new(
+            Tag(0x0018, 0x9314),
+            VR::SQ,
+            DataSetSequence::new(vec![ct_recon], Length::UNDEFINED),
+        ));
+        shared_fg_item.put_element(DataElement::new(
+            Tag(0x0018, 0x9321),
+            VR::SQ,
+            DataSetSequence::new(vec![ct_exposure], Length::UNDEFINED),
+        ));
+
+        let mut ds = InMemDicomObject::new_empty();
+        put_str(&mut ds, tags::STUDY_INSTANCE_UID, VR::UI, "1.2.840.2000.1");
+        put_str(&mut ds, tags::SERIES_INSTANCE_UID, VR::UI, "1.2.840.2000.1.1");
+        put_str(&mut ds, tags::SOP_INSTANCE_UID, VR::UI, "1.2.840.2000.1.1.1");
+        put_str(&mut ds, tags::SOP_CLASS_UID, VR::UI, uids::ENHANCED_CT_IMAGE_STORAGE);
+        put_str(&mut ds, tags::MODALITY, VR::CS, "CT");
+        put_str(&mut ds, Tag(0x0008, 0x0070), VR::LO, "HOLOGIC, Inc.");
+        put_str(&mut ds, Tag(0x0018, 0x1020), VR::LO, "AWS_2.4.1");
+        ds.put_element(DataElement::new(
+            tags::SHARED_FUNCTIONAL_GROUPS_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::new(vec![shared_fg_item], Length::UNDEFINED),
+        ));
+
+        let raw = write_part10(ds, uids::ENHANCED_CT_IMAGE_STORAGE, "1.2.840.2000.1.1.1");
+        let parsed = parse_dicom_instances(&[raw]).expect("parse enhanced CT functional groups");
+        let rec = &parsed[0].series;
+        assert_eq!(rec.slice_thickness_mm, Some(1.0));
+        assert_eq!(rec.convolution_kernel.as_deref(), Some("STANDARD"));
+        assert_eq!(rec.reconstruction_method.as_deref(), Some("ITERATIVE"));
+        assert_eq!(rec.ctdi_vol, Some(14.25));
+        assert_eq!(rec.scanner_software_version.as_deref(), Some("AWS_2.4.1"));
+    }
+
+    #[test]
+    fn extracts_and_deduplicates_referenced_series_uids_for_sr_and_seg() {
+        // 1. SR with CurrentRequestedProcedureEvidenceSequence (0040,A375) -> ReferencedSeriesSequence (0008,1115)
+        let mut sr_ref_1 = InMemDicomObject::new_empty();
+        put_str(&mut sr_ref_1, tags::SERIES_INSTANCE_UID, VR::UI, "1.2.3.10");
+        let mut sr_ref_2 = InMemDicomObject::new_empty();
+        put_str(&mut sr_ref_2, tags::SERIES_INSTANCE_UID, VR::UI, "1.2.3.20");
+        let mut ev_item = InMemDicomObject::new_empty();
+        ev_item.put_element(DataElement::new(
+            Tag(0x0008, 0x1115),
+            VR::SQ,
+            DataSetSequence::new(vec![sr_ref_2, sr_ref_1], Length::UNDEFINED),
+        ));
+
+        let mut sr = InMemDicomObject::new_empty();
+        put_str(&mut sr, tags::STUDY_INSTANCE_UID, VR::UI, "1.2.3");
+        put_str(&mut sr, tags::SERIES_INSTANCE_UID, VR::UI, "1.2.3.99");
+        put_str(&mut sr, tags::SOP_INSTANCE_UID, VR::UI, "1.2.3.99.1");
+        put_str(&mut sr, tags::SOP_CLASS_UID, VR::UI, uids::COMPREHENSIVE_SR_STORAGE);
+        put_str(&mut sr, tags::MODALITY, VR::CS, "SR");
+        sr.put_element(DataElement::new(
+            Tag(0x0040, 0xA375),
+            VR::SQ,
+            DataSetSequence::new(vec![ev_item], Length::UNDEFINED),
+        ));
+
+        // Duplicate SeriesInstanceUID at top-level (0008,1115) should deduplicate cleanly
+        let mut top_dup = InMemDicomObject::new_empty();
+        put_str(&mut top_dup, tags::SERIES_INSTANCE_UID, VR::UI, "1.2.3.10");
+        sr.put_element(DataElement::new(
+            Tag(0x0008, 0x1115),
+            VR::SQ,
+            DataSetSequence::new(vec![top_dup], Length::UNDEFINED),
+        ));
+
+        // 2. SEG with top-level ReferencedSeriesSequence (0008,1115)
+        let mut seg_ref = InMemDicomObject::new_empty();
+        put_str(&mut seg_ref, tags::SERIES_INSTANCE_UID, VR::UI, "1.2.3.10");
+        let mut seg = InMemDicomObject::new_empty();
+        put_str(&mut seg, tags::STUDY_INSTANCE_UID, VR::UI, "1.2.3");
+        put_str(&mut seg, tags::SERIES_INSTANCE_UID, VR::UI, "1.2.3.98");
+        put_str(&mut seg, tags::SOP_INSTANCE_UID, VR::UI, "1.2.3.98.1");
+        put_str(&mut seg, tags::SOP_CLASS_UID, VR::UI, uids::SEGMENTATION_STORAGE);
+        put_str(&mut seg, tags::MODALITY, VR::CS, "SEG");
+        seg.put_element(DataElement::new(
+            Tag(0x0008, 0x1115),
+            VR::SQ,
+            DataSetSequence::new(vec![seg_ref], Length::UNDEFINED),
+        ));
+
+        let sr_raw = write_part10(sr, uids::COMPREHENSIVE_SR_STORAGE, "1.2.3.99.1");
+        let seg_raw = write_part10(seg, uids::SEGMENTATION_STORAGE, "1.2.3.98.1");
+        let parsed = parse_dicom_instances(&[sr_raw, seg_raw]).expect("parse SR and SEG");
+        assert_eq!(parsed.len(), 2);
+
+        let seg_rec = parsed.iter().find(|s| s.series.modality == "SEG").unwrap();
+        assert_eq!(seg_rec.series.referenced_series_uids, vec!["1.2.3.10"]);
+
+        let sr_rec = parsed.iter().find(|s| s.series.modality == "SR").unwrap();
+        assert_eq!(
+            sr_rec.series.referenced_series_uids,
+            vec!["1.2.3.10", "1.2.3.20"]
+        );
     }
 }

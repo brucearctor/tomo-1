@@ -1245,6 +1245,7 @@ mod tests {
             cohort_tags: vec![],
             thumbnail_url: None,
             score: None,
+            ..Default::default()
         };
         let mut voxels = vec![0.0_f32; 48];
         voxels[0] = 1.0; // slice 0 -> segment label 1

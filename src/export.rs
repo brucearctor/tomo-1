@@ -566,6 +566,7 @@ mod tests {
             cohort_tags: vec!["baseline".to_string()],
             thumbnail_url: None,
             score: None,
+            ..Default::default()
         }];
 
         let bytes = format_series_cohort_parquet(&rows).expect("encode series parquet");
