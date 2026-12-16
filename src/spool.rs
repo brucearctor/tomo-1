@@ -1360,6 +1360,29 @@ impl StudySpooler {
     }
 }
 
+struct InflightBytesGuard<'a> {
+    counter: &'a AtomicU64,
+    bytes: u64,
+}
+
+impl InflightBytesGuard<'_> {
+    fn disarm(&mut self) {
+        self.bytes = 0;
+    }
+}
+
+impl Drop for InflightBytesGuard<'_> {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.counter
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    Some(cur.saturating_sub(self.bytes))
+                })
+                .ok();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1702,28 +1725,5 @@ mod tests {
         assert_eq!(flushed.len(), 1);
         assert_eq!(spooler.inflight_cached_bytes(), 0);
         spooler.shutdown().await.expect("shutdown");
-    }
-}
-
-struct InflightBytesGuard<'a> {
-    counter: &'a AtomicU64,
-    bytes: u64,
-}
-
-impl InflightBytesGuard<'_> {
-    fn disarm(&mut self) {
-        self.bytes = 0;
-    }
-}
-
-impl Drop for InflightBytesGuard<'_> {
-    fn drop(&mut self) {
-        if self.bytes > 0 {
-            self.counter
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                    Some(cur.saturating_sub(self.bytes))
-                })
-                .ok();
-        }
     }
 }
