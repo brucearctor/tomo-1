@@ -10679,11 +10679,9 @@ fn build_m02_ct_slice_part10(
         VR::US,
         PrimitiveValue::from(0u16),
     ));
-    let mut pixels = vec![0u8; 8 * 8 * 2];
-    for (idx, chunk) in pixels.chunks_exact_mut(2).enumerate() {
-        let val = ((idx as u16) + (instance_num as u16) * 5).to_le_bytes();
-        chunk.copy_from_slice(&val);
-    }
+    let pixels: Vec<u8> = (0u16..(8 * 8))
+        .flat_map(|idx| (idx + (instance_num as u16) * 5).to_le_bytes())
+        .collect();
     obj.put_element(DataElement::new(
         tags::PIXEL_DATA,
         VR::OW,
