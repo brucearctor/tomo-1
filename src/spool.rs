@@ -761,13 +761,7 @@ impl StudySpooler {
     }
 
     fn release_inflight_bytes(&self, bytes: u64) {
-        if bytes > 0 {
-            self.inflight_bytes
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                    Some(cur.saturating_sub(bytes))
-                })
-                .ok();
-        }
+        atomic_saturating_sub(&self.inflight_bytes, bytes);
     }
 
     /// Durably accepts a received SOP instance into its study batch and appends to `journal.ndjson`.
@@ -1360,6 +1354,20 @@ impl StudySpooler {
     }
 }
 
+fn atomic_saturating_sub(counter: &AtomicU64, bytes: u64) {
+    if bytes == 0 {
+        return;
+    }
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        let next = cur.saturating_sub(bytes);
+        match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
 struct InflightBytesGuard<'a> {
     counter: &'a AtomicU64,
     bytes: u64,
@@ -1373,13 +1381,7 @@ impl InflightBytesGuard<'_> {
 
 impl Drop for InflightBytesGuard<'_> {
     fn drop(&mut self) {
-        if self.bytes > 0 {
-            self.counter
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                    Some(cur.saturating_sub(self.bytes))
-                })
-                .ok();
-        }
+        atomic_saturating_sub(self.counter, self.bytes);
     }
 }
 
