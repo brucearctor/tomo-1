@@ -191,6 +191,8 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                        --spool-grace-ms <N>       Post-release study debounce settle ms (default: 500)\n  \
                        --spool-idle-ms <N>        In-study idle debounce ms (default: 5000)\n  \
                        --spool-max-wait-ms <N>    Max study assembly wait cap ms (default: 60000)\n  \
+                       --spool-max-inflight-bytes <B> Max inflight cached bytes before backpressure (default: 536870912)\n  \
+                       --spool-max-history-entries <N> Max retained assembled study history entries (default: 10000)\n  \
                        --dimse-move-dest <AE=H:P> Register C-MOVE / HTTP PACS destination (host:port or tls://host:port[?sni=host])\n  \
                        --stow-dest <AE=URL>       Register outbound DICOMweb STOW-RS destination (stow://, stows://, http://, https://)\n  \
                        --dimse-tls-cert <PATH>    PEM certificate chain for DIMSE TLS SCP\n  \
@@ -444,6 +446,14 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(60_000);
+    let mut spool_max_inflight_bytes: usize = std::env::var("SPOOL_MAX_INFLIGHT_BYTES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(512 * 1024 * 1024);
+    let mut spool_max_history_entries: usize = std::env::var("SPOOL_MAX_HISTORY_ENTRIES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(10_000);
     let mut dimse_move_dests = match std::env::var("DIMSE_MOVE_DESTINATIONS") {
         Ok(raw) => parse_move_destinations(&raw)?,
         Err(_) => std::collections::BTreeMap::new(),
@@ -851,6 +861,16 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--spool-max-wait-ms" => {
                 if let Some(v) = args.next() {
                     spool_max_wait_ms = v.parse()?;
+                }
+            }
+            "--spool-max-inflight-bytes" => {
+                if let Some(v) = args.next() {
+                    spool_max_inflight_bytes = v.parse()?;
+                }
+            }
+            "--spool-max-history-entries" => {
+                if let Some(v) = args.next() {
+                    spool_max_history_entries = v.parse()?;
                 }
             }
             "--dimse-move-dest" => {
@@ -1344,7 +1364,8 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     max_study_wait_ms: spool_max_wait_ms,
                     scan_interval_ms: 100,
                     deid: deid.enabled.then(|| deid.clone()),
-                    ..SpoolConfig::default()
+                    max_history_entries: spool_max_history_entries,
+                    max_inflight_bytes: spool_max_inflight_bytes,
                 },
                 ingest_mode.writes_lance().then(|| Arc::clone(&store_arc)),
                 Some(Arc::clone(&webhooks)),

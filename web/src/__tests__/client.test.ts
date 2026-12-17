@@ -45,6 +45,7 @@ import {
   getPresetsForModality,
   parseContentDispositionFilename,
   parseTagListInput,
+  prefetchStudyPriors,
   previewDeidPolicy,
   reembedDatasets,
   resetApiClientConfig,
@@ -1964,6 +1965,64 @@ describe('DICOM Lance API helpers', () => {
     expect(getApiBaseUrl()).toBe('');
     expect(getCornerstoneWithCredentials()).toBe(false);
     expect(resolveApiOrigin('https://app.example.org/')).toBe('https://app.example.org');
+  });
+
+  it('prefetchStudyPriors posts policy payload, encodes study UID, and surfaces 401/403 errors', async () => {
+    const calls: Array<{ url: string; method?: string; body?: string }> = [];
+    configureApiClient({
+      fetchImpl: async (input, init) => {
+        calls.push({
+          url: String(input),
+          method: init?.method,
+          body: typeof init?.body === 'string' ? init.body : undefined,
+        });
+        return new Response(
+          JSON.stringify({
+            current_study_uid: '1.2.3/4',
+            source_ae: 'PACS_ARCHIVE',
+            move_destination_ae: 'DICOMLANCE',
+            dry_run: true,
+            candidates_found: 2,
+            selected_prior_uids: ['1.2.3.0'],
+            already_local_uids: [],
+            moved_priors: [],
+            total_completed_subops: 0,
+            total_failed_subops: 0,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      },
+    });
+
+    const rep = await prefetchStudyPriors('1.2.3/4', {
+      source_ae: 'PACS_ARCHIVE',
+      max_priors: 2,
+      lookback_days: 180,
+      match_modality: true,
+      match_body_part: false,
+      dry_run: true,
+    });
+    expect(rep.selected_prior_uids).toEqual(['1.2.3.0']);
+    expect(calls[0].url).toBe('/api/studies/1.2.3%2F4/prefetch');
+    expect(calls[0].method).toBe('POST');
+    expect(JSON.parse(calls[0].body ?? '{}')).toEqual({
+      source_ae: 'PACS_ARCHIVE',
+      max_priors: 2,
+      lookback_days: 180,
+      match_modality: true,
+      match_body_part: false,
+      dry_run: true,
+    });
+
+    configureApiClient({
+      fetchImpl: async () => new Response('unauthorized', { status: 401 }),
+    });
+    await expect(prefetchStudyPriors('1.2.3')).rejects.toBeInstanceOf(ApiUnauthorizedError);
+
+    configureApiClient({
+      fetchImpl: async () => new Response('forbidden', { status: 403 }),
+    });
+    await expect(prefetchStudyPriors('1.2.3')).rejects.toBeInstanceOf(ApiForbiddenError);
   });
 
   afterEach(() => {

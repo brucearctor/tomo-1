@@ -93,6 +93,14 @@ jobs:
           helm template dicom-lance deploy/helm/dicom-lance --set webhooks.url=https://ai.example.org/hook --set webhooks.secret=hook-secret | grep -q 'WEBHOOK_SECRET'
           helm template dicom-lance deploy/helm/dicom-lance --set deidentify.profile=retain_longitudinal_dates | grep -q 'DEID_PROFILE'
           helm template dicom-lance deploy/helm/dicom-lance --set inference.url=https://ai.example.org/infer --set inference.token=infer-secret | grep -q 'INFERENCE_URL'
+          helm template dicom-lance deploy/helm/dicom-lance --set prefetch.auto=true --set prefetch.sourceAe=PACS --set prefetch.maxPriors=5 --set prefetch.lookbackDays=730 --set dimse.moveDestinations="PACS=10.0.0.5:104" | grep -q 'PREFETCH_AUTO'
+          helm template dicom-lance deploy/helm/dicom-lance --set prefetch.auto=true --set prefetch.sourceAe=PACS --set dimse.moveDestinations="PACS=10.0.0.5:104" | grep -q 'PREFETCH_SOURCE_AE'
+          helm template dicom-lance deploy/helm/dicom-lance --set prefetch.auto=true --set prefetch.sourceAe=PACS --set prefetch.maxPriors=5 --set dimse.moveDestinations="PACS=10.0.0.5:104" | grep -q 'PREFETCH_MAX_PRIORS'
+          helm template dicom-lance deploy/helm/dicom-lance --set prefetch.auto=true --set prefetch.sourceAe=PACS --set prefetch.lookbackDays=730 --set dimse.moveDestinations="PACS=10.0.0.5:104" | grep -q 'PREFETCH_LOOKBACK_DAYS'
+          helm template dicom-lance deploy/helm/dicom-lance --set dimse.ingestMode=both --set dimse.spool.dir=/data/spool | grep -q 'INGEST_MODE'
+          helm template dicom-lance deploy/helm/dicom-lance --set dimse.ingestMode=both --set dimse.spool.dir=/data/spool | grep -q 'SPOOL_DIR'
+          helm template dicom-lance deploy/helm/dicom-lance --set dimse.ingestMode=both --set dimse.spool.dir=/data/spool | grep -q 'SPOOL_MAX_INFLIGHT_BYTES'
+          helm template dicom-lance deploy/helm/dicom-lance --set dimse.ingestMode=both --set dimse.spool.dir=/data/spool | grep -q 'SPOOL_MAX_HISTORY_ENTRIES'
 
       - name: Validate Docker Compose (default, MinIO S3 profile, and OHIF v3 example)
         run: |

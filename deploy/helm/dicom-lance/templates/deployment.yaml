@@ -101,6 +101,25 @@ spec:
                   key: INFERENCE_TOKEN
             {{- end }}
             {{- end }}
+            - name: PREFETCH_AUTO
+              value: {{ .Values.prefetch.auto | quote }}
+            {{- if or .Values.prefetch.auto .Values.prefetch.sourceAe }}
+            {{- $prefetchSource := required "prefetch.sourceAe is required when prefetch.auto=true" .Values.prefetch.sourceAe }}
+            - name: PREFETCH_SOURCE_AE
+              value: {{ $prefetchSource | quote }}
+            {{- if .Values.prefetch.moveDestAe }}
+            - name: PREFETCH_MOVE_DEST_AE
+              value: {{ .Values.prefetch.moveDestAe | quote }}
+            {{- end }}
+            - name: PREFETCH_MAX_PRIORS
+              value: {{ .Values.prefetch.maxPriors | quote }}
+            - name: PREFETCH_LOOKBACK_DAYS
+              value: {{ .Values.prefetch.lookbackDays | quote }}
+            - name: PREFETCH_MATCH_MODALITY
+              value: {{ .Values.prefetch.matchModality | quote }}
+            - name: PREFETCH_MATCH_BODY_PART
+              value: {{ .Values.prefetch.matchBodyPart | quote }}
+            {{- end }}
             {{- if .Values.dimse.enabled }}
             - name: DIMSE_PORT
               value: {{ .Values.dimse.port | quote }}
@@ -108,9 +127,37 @@ spec:
               value: {{ .Values.dimse.aeTitle | quote }}
             - name: DIMSE_STRICT_AE
               value: {{ .Values.dimse.strictAe | quote }}
+            {{- if .Values.dimse.allowedCallingAes }}
+            - name: DIMSE_ALLOWED_CALLING_AES
+              value: {{ .Values.dimse.allowedCallingAes | quote }}
+            {{- end }}
+            {{- if .Values.dimse.ingestMode }}
+            - name: INGEST_MODE
+              value: {{ .Values.dimse.ingestMode | quote }}
+            {{- end }}
             {{- if .Values.dimse.moveDestinations }}
             - name: DIMSE_MOVE_DESTINATIONS
               value: {{ .Values.dimse.moveDestinations | quote }}
+            {{- end }}
+            {{- if .Values.dimse.stowDestinations }}
+            - name: STOW_DESTINATIONS
+              value: {{ .Values.dimse.stowDestinations | quote }}
+            {{- end }}
+            {{- if or .Values.dimse.spool.dir (ne .Values.dimse.ingestMode "lance") }}
+            {{- if .Values.dimse.spool.dir }}
+            - name: SPOOL_DIR
+              value: {{ .Values.dimse.spool.dir | quote }}
+            {{- end }}
+            - name: SPOOL_GRACE_MS
+              value: {{ .Values.dimse.spool.graceMs | quote }}
+            - name: SPOOL_IDLE_MS
+              value: {{ .Values.dimse.spool.idleMs | quote }}
+            - name: SPOOL_MAX_WAIT_MS
+              value: {{ .Values.dimse.spool.maxWaitMs | quote }}
+            - name: SPOOL_MAX_INFLIGHT_BYTES
+              value: {{ .Values.dimse.spool.maxInflightBytes | quote }}
+            - name: SPOOL_MAX_HISTORY_ENTRIES
+              value: {{ .Values.dimse.spool.maxHistoryEntries | quote }}
             {{- end }}
             {{- if .Values.dimse.tls.enabled }}
             {{- $tlsSecret := required "dimse.tls.existingSecret is required when dimse.tls.enabled=true" .Values.dimse.tls.existingSecret }}

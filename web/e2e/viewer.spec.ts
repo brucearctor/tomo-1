@@ -141,6 +141,8 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
           data_dir: '/tmp/mock',
           embedder: 'local-multimodal-768',
           dimse_move_destinations: ['PACS_ARCHIVE'],
+          prefetch_enabled: true,
+          prefetch_source_ae: 'PACS_ARCHIVE',
           blob_v2_kind_sample: 'Packed',
           blob_v2_inline_threshold_bytes: 4096,
           available_body_parts: ['CHEST'],
@@ -1924,6 +1926,8 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
           data_dir: '/tmp/mock',
           embedder: 'local-multimodal-768',
           dimse_move_destinations: ['PACS_ARCHIVE'],
+          prefetch_enabled: true,
+          prefetch_source_ae: 'PACS_ARCHIVE',
           blob_v2_kind_sample: 'Packed',
           blob_v2_inline_threshold_bytes: 4096,
           available_body_parts: ['CHEST'],
@@ -2439,6 +2443,103 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
     expect(analyticsA11y.violations).toEqual([]);
     await analyticsDialog.getByRole('button', { name: 'Filter CT (1)' }).click();
     await expect(analyticsDialog).not.toBeVisible();
+
+    const storageCounts = await page.evaluate(() => ({
+      local: window.localStorage.length,
+      session: window.sessionStorage.length,
+      cookies: document.cookie,
+    }));
+    expect(storageCounts).toEqual({ local: 0, session: 0, cookies: '' });
+    expect(errors).toEqual([]);
+  });
+
+  test('verifies Fetch Priors modal (dry-run C-FIND and live C-MOVE) with Axe WCAG 2.2 AA and Zero Browser Storage', async ({
+    page,
+  }) => {
+    await page.route('**/api/events*', (route) =>
+      route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+        },
+        body: 'event: connected\ndata: {"ok":true}\n\n',
+      }),
+    );
+
+    const prefetchRequests: Array<Record<string, unknown>> = [];
+    await page.route('**/api/studies/*/prefetch', async (route) => {
+      const body = (route.request().postDataJSON() ?? {}) as Record<string, unknown>;
+      prefetchRequests.push(body);
+      const dryRun = Boolean(body.dry_run);
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          current_study_uid: '1.2.826.0.1.3680043.10.5432.1001',
+          source_ae: String(body.source_ae ?? 'PACS_ARCHIVE'),
+          move_destination_ae: String(body.move_destination_ae ?? 'DICOMLANCE'),
+          dry_run: dryRun,
+          candidates_found: 2,
+          selected_prior_uids: ['1.2.826.0.1.3680043.10.5432.0900'],
+          already_local_uids: [],
+          moved_priors: dryRun
+            ? []
+            : [
+                {
+                  study_instance_uid: '1.2.826.0.1.3680043.10.5432.0900',
+                  status_hex: '0x0000',
+                  completed: 12,
+                  failed: 0,
+                  warning: 0,
+                  succeeded: true,
+                },
+              ],
+          total_completed_subops: dryRun ? 0 : 12,
+          total_failed_subops: 0,
+        }),
+      });
+    });
+
+    const errors = collectErrors(page);
+    await page.goto('/');
+
+    await page
+      .getByRole('button', { name: /Fetch priors for/i })
+      .first()
+      .click();
+    const prefetchDialog = page.getByRole('dialog', {
+      name: /Fetch Prior Studies/i,
+    });
+    await expect(prefetchDialog).toBeVisible();
+    await prefetchDialog.locator('#prefetch-max-priors').fill('2');
+    await prefetchDialog.getByRole('button', { name: 'Preview Priors' }).click();
+    await expect(prefetchDialog.getByText('Dry-run C-FIND')).toBeVisible();
+    await expect(
+      prefetchDialog.getByText('1.2.826.0.1.3680043.10.5432.0900'),
+    ).toBeVisible();
+    await prefetchDialog.getByLabel('Dry run (C-FIND preview only)').uncheck();
+    await prefetchDialog.getByRole('button', { name: 'Fetch Priors' }).click();
+    await expect(prefetchDialog.getByText('Live C-MOVE')).toBeVisible();
+    await expect(prefetchDialog.getByText(/Moved \(12 ok, 0 fail, 0x0000\)/i)).toBeVisible();
+    expect(prefetchRequests).toHaveLength(2);
+    expect(prefetchRequests[0]).toMatchObject({
+      source_ae: 'PACS_ARCHIVE',
+      max_priors: 2,
+      dry_run: true,
+    });
+    expect(prefetchRequests[1]).toMatchObject({
+      source_ae: 'PACS_ARCHIVE',
+      max_priors: 2,
+      dry_run: false,
+    });
+    const prefetchA11y = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+      .options({ rules: { 'target-size': { enabled: true } } })
+      .analyze();
+    expect(prefetchA11y.violations).toEqual([]);
+    await prefetchDialog.getByRole('button', { name: 'Close' }).click();
+    await expect(prefetchDialog).toBeHidden();
 
     const storageCounts = await page.evaluate(() => ({
       local: window.localStorage.length,

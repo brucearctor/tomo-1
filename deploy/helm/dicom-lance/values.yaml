@@ -52,12 +52,31 @@ inference:
   url: ""
   token: ""
 
+prefetch:
+  auto: false
+  sourceAe: ""
+  moveDestAe: ""
+  maxPriors: 3
+  lookbackDays: 365
+  matchModality: true
+  matchBodyPart: true
+
 dimse:
   enabled: true
   port: 11112
   aeTitle: "DICOMLANCE"
   strictAe: true
+  allowedCallingAes: ""
+  ingestMode: "lance"
   moveDestinations: ""
+  stowDestinations: ""
+  spool:
+    dir: ""
+    graceMs: 500
+    idleMs: 5000
+    maxWaitMs: 60000
+    maxInflightBytes: 536870912
+    maxHistoryEntries: 10000
   tls:
     enabled: false
     existingSecret: ""

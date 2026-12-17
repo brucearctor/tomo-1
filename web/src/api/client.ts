@@ -210,6 +210,8 @@ export interface StoreStats {
   webhooks_configured?: number;
   ups_auto_enqueue?: boolean;
   ups_open_workitems?: number;
+  prefetch_enabled?: boolean;
+  prefetch_source_ae?: string | null;
   blob_v2_kind_sample: string | null;
   blob_v2_inline_threshold_bytes: number;
   series_dataset: DatasetStats;
@@ -1171,6 +1173,54 @@ export async function routeStudyToPacs(
     throw new Error(`Study PACS route failed (${res.status}): ${msg}`);
   }
   return (await res.json()) as RouteStudyResponse;
+}
+
+export interface PrefetchStudyRequest {
+  source_ae?: string;
+  move_destination_ae?: string;
+  max_priors?: number;
+  lookback_days?: number;
+  match_modality?: boolean;
+  match_body_part?: boolean;
+  dry_run?: boolean;
+}
+
+export interface PrefetchPriorOutcome {
+  study_instance_uid: string;
+  status_hex: string;
+  completed: number;
+  failed: number;
+  warning: number;
+  succeeded: boolean;
+}
+
+export interface PrefetchExecutionReport {
+  current_study_uid: string;
+  source_ae: string;
+  move_destination_ae: string;
+  dry_run: boolean;
+  candidates_found: number;
+  selected_prior_uids: string[];
+  already_local_uids: string[];
+  moved_priors: PrefetchPriorOutcome[];
+  total_completed_subops: number;
+  total_failed_subops: number;
+}
+
+export async function prefetchStudyPriors(
+  studyUid: string,
+  req: PrefetchStudyRequest = {},
+): Promise<PrefetchExecutionReport> {
+  const res = await apiFetch(`/api/studies/${encodeURIComponent(studyUid)}/prefetch`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+  if (!res.ok) {
+    const msg = await res.text();
+    throw new Error(`Prior-study prefetch failed (${res.status}): ${msg}`);
+  }
+  return (await res.json()) as PrefetchExecutionReport;
 }
 
 export interface RetentionPolicyRequest {
