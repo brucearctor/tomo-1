@@ -2549,4 +2549,192 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
     expect(storageCounts).toEqual({ local: 0, session: 0, cookies: '' });
     expect(errors).toEqual([]);
   });
+
+  test('verifies 1-click Compare Prior longitudinal 2-Up Compare with Axe WCAG 2.2 AA and Zero Browser Storage', async ({
+    page,
+  }) => {
+    await page.route('**/api/events*', (route) =>
+      route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+        },
+        body: 'event: connected\ndata: {"ok":true}\n\n',
+      }),
+    );
+
+    const LONG_CURR_STUDY = '1.2.826.0.1.3680043.10.5432.6002';
+    const LONG_CURR_SERIES = '1.2.826.0.1.3680043.10.5432.6002.1';
+    const LONG_PRIOR_STUDY = '1.2.826.0.1.3680043.10.5432.6001';
+    const LONG_PRIOR_SERIES = '1.2.826.0.1.3680043.10.5432.6001.1';
+    const OTHER_STUDY = '1.2.826.0.1.3680043.10.5432.7001';
+    const OTHER_SERIES = '1.2.826.0.1.3680043.10.5432.7001.1';
+
+    await page.route('**/api/search**', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          studies: [
+            {
+              study_instance_uid: LONG_CURR_STUDY,
+              patient_id: 'PAT-LONG-1',
+              patient_name: 'Longitudinal^Maya',
+              accession_number: 'ACC-L2',
+              study_date: '20260615',
+              study_description: 'Chest CT Follow-up',
+              modalities: ['CT'],
+              max_score: 0.99,
+              series: [
+                {
+                  study_instance_uid: LONG_CURR_STUDY,
+                  series_instance_uid: LONG_CURR_SERIES,
+                  patient_id: 'PAT-LONG-1',
+                  patient_name: 'Longitudinal^Maya',
+                  accession_number: 'ACC-L2',
+                  study_date: '20260615',
+                  study_description: 'Chest CT Follow-up',
+                  modality: 'CT',
+                  body_part_examined: 'CHEST',
+                  series_number: 1,
+                  series_description: 'Follow-up Lung Window',
+                  instance_count: 1,
+                  frame_count: 1,
+                  rows: 64,
+                  columns: 64,
+                  spacing_x_mm: 1.25,
+                  spacing_y_mm: 1.25,
+                  spacing_z_mm: 2.5,
+                  window_center_default: -600,
+                  window_width_default: 1500,
+                  is_volumetric: false,
+                  sr_text: '',
+                  cohort_tags: [],
+                  thumbnail_url: `/api/series/${LONG_CURR_STUDY}/${LONG_CURR_SERIES}/thumbnail`,
+                  score: 0.99,
+                },
+              ],
+            },
+            {
+              study_instance_uid: LONG_PRIOR_STUDY,
+              patient_id: 'PAT-LONG-1',
+              patient_name: 'Longitudinal^Maya',
+              accession_number: 'ACC-L1',
+              study_date: '20251215',
+              study_description: 'Chest CT Baseline',
+              modalities: ['CT'],
+              max_score: 0.9,
+              series: [
+                {
+                  study_instance_uid: LONG_PRIOR_STUDY,
+                  series_instance_uid: LONG_PRIOR_SERIES,
+                  patient_id: 'PAT-LONG-1',
+                  patient_name: 'Longitudinal^Maya',
+                  accession_number: 'ACC-L1',
+                  study_date: '20251215',
+                  study_description: 'Chest CT Baseline',
+                  modality: 'CT',
+                  body_part_examined: 'CHEST',
+                  series_number: 1,
+                  series_description: 'Baseline Lung Window',
+                  instance_count: 1,
+                  frame_count: 1,
+                  rows: 64,
+                  columns: 64,
+                  spacing_x_mm: 1.25,
+                  spacing_y_mm: 1.25,
+                  spacing_z_mm: 2.5,
+                  window_center_default: -600,
+                  window_width_default: 1500,
+                  is_volumetric: false,
+                  sr_text: '',
+                  cohort_tags: [],
+                  thumbnail_url: `/api/series/${LONG_PRIOR_STUDY}/${LONG_PRIOR_SERIES}/thumbnail`,
+                  score: 0.9,
+                },
+              ],
+            },
+            {
+              study_instance_uid: OTHER_STUDY,
+              patient_id: 'OTHER-PAT',
+              patient_name: 'Control^Alex',
+              accession_number: 'ACC-O1',
+              study_date: '20260110',
+              study_description: 'Head CT',
+              modalities: ['CT'],
+              max_score: 0.7,
+              series: [
+                {
+                  study_instance_uid: OTHER_STUDY,
+                  series_instance_uid: OTHER_SERIES,
+                  patient_id: 'OTHER-PAT',
+                  patient_name: 'Control^Alex',
+                  accession_number: 'ACC-O1',
+                  study_date: '20260110',
+                  study_description: 'Head CT',
+                  modality: 'CT',
+                  body_part_examined: 'HEAD',
+                  series_number: 1,
+                  series_description: 'Brain 5mm',
+                  instance_count: 1,
+                  frame_count: 1,
+                  rows: 64,
+                  columns: 64,
+                  spacing_x_mm: 1.25,
+                  spacing_y_mm: 1.25,
+                  spacing_z_mm: 5.0,
+                  window_center_default: 40,
+                  window_width_default: 80,
+                  is_volumetric: false,
+                  sr_text: '',
+                  cohort_tags: [],
+                  thumbnail_url: `/api/series/${OTHER_STUDY}/${OTHER_SERIES}/thumbnail`,
+                  score: 0.7,
+                },
+              ],
+            },
+          ],
+        }),
+      }),
+    );
+
+    const errors = collectErrors(page);
+    await page.goto('/');
+
+    const comparePriorBtn = page.getByRole('button', {
+      name: /Compare Prior for Longitudinal\^Maya \(2025-12-15 \(-182d\)\)/i,
+    });
+    await expect(comparePriorBtn).toBeVisible();
+    await comparePriorBtn.click();
+
+    await expect(
+      page.getByRole('button', { name: /Compare Prior \(2025-12-15 \(-182d\)\)/i }),
+    ).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByRole('button', { name: 'Sync Scroll' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    await expect(page.getByRole('button', { name: 'Sync W/L' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    await expect(page.getByText('Current 2026-06-15 vs Prior 2025-12-15 (-182d)')).toBeVisible();
+    await expect(page.getByText(/Current \(2026-06-15\):/)).toBeVisible();
+    await expect(page.getByText(/Prior \(2025-12-15 \(-182d\)\):/)).toBeVisible();
+
+    const comparePriorA11y = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+      .options({ rules: { 'target-size': { enabled: true } } })
+      .analyze();
+    expect(comparePriorA11y.violations).toEqual([]);
+
+    const storageCounts = await page.evaluate(() => ({
+      local: window.localStorage.length,
+      session: window.sessionStorage.length,
+      cookies: document.cookie,
+    }));
+    expect(storageCounts).toEqual({ local: 0, session: 0, cookies: '' });
+    expect(errors).toEqual([]);
+  });
 });

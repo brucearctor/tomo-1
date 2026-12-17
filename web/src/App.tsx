@@ -85,6 +85,11 @@ import {
 import { computeCohortAnalytics } from './cornerstone/cohortCharts';
 import { DicomWorkspace } from './cornerstone/DicomWorkspace';
 import { purgeCornerstoneMemory } from './cornerstone/init';
+import {
+  formatDicomDateIso,
+  formatPriorDeltaLabel,
+  pickBestPriorForStudy,
+} from './cornerstone/priorPairing';
 import { isEditableEventTarget, WORKSTATION_SHORTCUTS } from './cornerstone/workstationShortcuts';
 
 const MODALITY_FILTERS = ['ALL', 'CT', 'MR', 'SR', 'SEG'];
@@ -166,6 +171,7 @@ export function App() {
   const [studyDateTo, setStudyDateTo] = useState('');
   const [cohortTag, setCohortTag] = useState('');
   const [pendingSliceIndex, setPendingSliceIndex] = useState<number | null>(null);
+  const [pendingCompareSeriesUid, setPendingCompareSeriesUid] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState('Initializing Lance v2.2 catalog...');
   const [busy, setBusy] = useState(false);
 
@@ -1981,6 +1987,19 @@ export function App() {
         .filter((ser) => ser.frame_count > 0 && ser.modality !== 'SEG'),
     [studies],
   );
+  const prefetchPriorPair = useMemo(
+    () => (prefetchStudy ? pickBestPriorForStudy(prefetchStudy, allImagingSeries) : null),
+    [prefetchStudy, allImagingSeries],
+  );
+  const handleCompareWithPrior = (study: StudySummary) => {
+    const pair = pickBestPriorForStudy(study, allImagingSeries);
+    if (!pair) return;
+    setSelectedSeries(pair.currentSeries);
+    setPendingCompareSeriesUid(pair.priorMatch.series.series_instance_uid);
+    setStatusMessage(
+      `Comparing ${study.patient_name} (${formatDicomDateIso(pair.currentSeries.study_date)}) with prior ${formatPriorDeltaLabel(pair.priorMatch.deltaDays, pair.priorMatch.studyDateIso)}.`,
+    );
+  };
   const scoreBadgePrefix =
     searchMode === 'bm25' ? 'BM25' : searchMode === 'vector' ? 'Vec' : 'RRF';
   const staleSeriesCount = stats?.embedding_provenance?.stale_series_count ?? 0;
@@ -2350,7 +2369,9 @@ export function App() {
           </div>
 
           <ul className="study-list" aria-label="DICOM Studies">
-            {studies.map((study) => (
+            {studies.map((study) => {
+              const bestPriorPair = pickBestPriorForStudy(study, allImagingSeries);
+              return (
               <li key={study.study_instance_uid} className="study-card">
                 <div className="study-header">
                   <div>
@@ -2410,6 +2431,17 @@ export function App() {
                         onClick={() => openPrefetchDialog(study)}
                       >
                         Fetch Priors
+                      </button>
+                    )}
+                    {bestPriorPair && (
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={busy || authRequired}
+                        aria-label={`Compare Prior for ${study.patient_name} (${formatPriorDeltaLabel(bestPriorPair.priorMatch.deltaDays, bestPriorPair.priorMatch.studyDateIso)})`}
+                        onClick={() => handleCompareWithPrior(study)}
+                      >
+                        Compare Prior
                       </button>
                     )}
                     {confirmDeleteStudyUid === study.study_instance_uid ? (
@@ -2585,7 +2617,8 @@ export function App() {
                   })}
                 </div>
               </li>
-            ))}
+              );
+            })}
           </ul>
         </aside>
 
@@ -2599,6 +2632,8 @@ export function App() {
             onNavigateToSlice={handleNavigateToSlice}
             requestedSliceIndex={pendingSliceIndex}
             onConsumedRequestedSlice={() => setPendingSliceIndex(null)}
+            requestedCompareSeriesUid={pendingCompareSeriesUid}
+            onConsumedRequestedCompare={() => setPendingCompareSeriesUid(null)}
             deidentifyEnabled={Boolean(stats?.deidentify_enabled)}
             canAnnotate={canAnnotate}
             onCatalogUpdated={() =>
@@ -4107,6 +4142,20 @@ export function App() {
                     </li>
                   ))}
                 </ul>
+              )}
+              {prefetchStudy && prefetchPriorPair && (
+                <div className="dialog-actions">
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => {
+                      prefetchDialogRef.current?.close();
+                      handleCompareWithPrior(prefetchStudy);
+                    }}
+                  >
+                    Compare Prior
+                  </button>
+                </div>
               )}
             </div>
           )}

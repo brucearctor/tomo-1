@@ -47,6 +47,11 @@ import {
 } from '../api/client';
 import { getCompareSyncBasis, resolveCompareSliceIndex } from './compareSync';
 import {
+  findPriorSeriesMatches,
+  formatDicomDateIso,
+  formatPriorDeltaLabel,
+} from './priorPairing';
+import {
   CINE_FPS_OPTIONS,
   clampCineFps,
   type CinePlayMode,
@@ -117,6 +122,8 @@ interface DicomWorkspaceProps {
   onNavigateToSlice?: (seriesUid: string, sliceSortIndex: number) => void;
   requestedSliceIndex?: number | null;
   onConsumedRequestedSlice?: () => void;
+  requestedCompareSeriesUid?: string | null;
+  onConsumedRequestedCompare?: () => void;
   deidentifyEnabled?: boolean;
   canAnnotate?: boolean;
   onCatalogUpdated?: () => Promise<void> | void;
@@ -184,6 +191,8 @@ export function DicomWorkspace({
   onNavigateToSlice,
   requestedSliceIndex,
   onConsumedRequestedSlice,
+  requestedCompareSeriesUid,
+  onConsumedRequestedCompare,
   deidentifyEnabled = false,
   canAnnotate = true,
   onCatalogUpdated,
@@ -341,12 +350,37 @@ export function DicomWorkspace({
     [allImagingSeries, series?.series_instance_uid],
   );
 
+  const priorMatches = useMemo(
+    () => (series ? findPriorSeriesMatches(series, allImagingSeries) : []),
+    [series, allImagingSeries],
+  );
+  const bestPrior = priorMatches[0] ?? null;
+  const priorUidSet = useMemo(
+    () => new Set(priorMatches.map((m) => m.series.series_instance_uid)),
+    [priorMatches],
+  );
+  const otherCompareCandidates = useMemo(
+    () => compareCandidates.filter((c) => !priorUidSet.has(c.series_instance_uid)),
+    [compareCandidates, priorUidSet],
+  );
+
   const compareSeries = useMemo(
     () =>
       compareCandidates.find((s) => s.series_instance_uid === compareSeriesUid) ??
+      bestPrior?.series ??
       compareCandidates[0] ??
       null,
-    [compareCandidates, compareSeriesUid],
+    [compareCandidates, compareSeriesUid, bestPrior],
+  );
+
+  const activePriorMatch = useMemo(
+    () =>
+      compareSeries
+        ? (priorMatches.find(
+            (m) => m.series.series_instance_uid === compareSeries.series_instance_uid,
+          ) ?? null)
+        : null,
+    [compareSeries, priorMatches],
   );
 
   const activeCompareSeriesUid =
@@ -419,6 +453,20 @@ export function DicomWorkspace({
     headerCacheRef.current.clear();
     setMprFocalPoint(null);
   }, [series?.series_instance_uid]);
+
+  useEffect(() => {
+    if (!requestedCompareSeriesUid) return;
+    if (
+      !compareCandidates.some((c) => c.series_instance_uid === requestedCompareSeriesUid)
+    ) {
+      return;
+    }
+    setCompareSeriesUid(requestedCompareSeriesUid);
+    setSyncScroll(true);
+    setSyncWl(true);
+    setViewMode('compare');
+    onConsumedRequestedCompare?.();
+  }, [requestedCompareSeriesUid, compareCandidates, onConsumedRequestedCompare]);
 
   useEffect(() => {
     if (viewMode !== 'mpr' && toolMode === 'Crosshairs') {
@@ -2443,6 +2491,25 @@ export function DicomWorkspace({
           >
             Compare
           </button>
+          {bestPrior && (
+            <button
+              type="button"
+              className="btn"
+              aria-pressed={
+                viewMode === 'compare' &&
+                compareSeries?.series_instance_uid === bestPrior.series.series_instance_uid
+              }
+              aria-label={`Compare Prior (${formatPriorDeltaLabel(bestPrior.deltaDays, bestPrior.studyDateIso)})`}
+              onClick={() => {
+                setCompareSeriesUid(bestPrior.series.series_instance_uid);
+                setSyncScroll(true);
+                setSyncWl(true);
+                setViewMode('compare');
+              }}
+            >
+              Compare Prior
+            </button>
+          )}
         </div>
         <span className="toolbar-separator" role="separator" aria-orientation="vertical" />
 
@@ -2733,13 +2800,46 @@ export function DicomWorkspace({
               value={compareSeries?.series_instance_uid ?? ''}
               onChange={(e) => setCompareSeriesUid(e.target.value)}
             >
-              {compareCandidates.map((cand) => (
-                <option key={cand.series_instance_uid} value={cand.series_instance_uid}>
-                  [{cand.modality}] {cand.patient_name} · {cand.series_description} (
-                  {cand.frame_count} frames)
-                </option>
-              ))}
+              {priorMatches.length > 0 ? (
+                <>
+                  <optgroup label="Patient Priors">
+                    {priorMatches.map((m) => (
+                      <option
+                        key={m.series.series_instance_uid}
+                        value={m.series.series_instance_uid}
+                      >
+                        Prior {formatPriorDeltaLabel(m.deltaDays, m.studyDateIso)} · [
+                        {m.series.modality}] {m.series.series_description} ({m.series.frame_count}{' '}
+                        frames)
+                      </option>
+                    ))}
+                  </optgroup>
+                  {otherCompareCandidates.length > 0 && (
+                    <optgroup label="Other Imaging Series">
+                      {otherCompareCandidates.map((cand) => (
+                        <option key={cand.series_instance_uid} value={cand.series_instance_uid}>
+                          [{cand.modality}] {cand.patient_name} · {cand.series_description} (
+                          {cand.frame_count} frames)
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                </>
+              ) : (
+                compareCandidates.map((cand) => (
+                  <option key={cand.series_instance_uid} value={cand.series_instance_uid}>
+                    [{cand.modality}] {cand.patient_name} · {cand.series_description} (
+                    {cand.frame_count} frames)
+                  </option>
+                ))
+              )}
             </select>
+            {activePriorMatch && (
+              <span className="prior-delta-badge">
+                Current {formatDicomDateIso(series.study_date)} vs Prior{' '}
+                {formatPriorDeltaLabel(activePriorMatch.deltaDays, activePriorMatch.studyDateIso)}
+              </span>
+            )}
           </div>
           <div className="compare-toggles-group">
             <button
@@ -2932,7 +3032,10 @@ export function DicomWorkspace({
                 </div>
               )}
               <div className="viewport-hud">
-                Primary: {series.modality} · {series.series_description} · Slice {sliceIndex + 1}/
+                {activePriorMatch
+                  ? `Current (${formatDicomDateIso(series.study_date)}): `
+                  : 'Primary: '}
+                {series.modality} · {series.series_description} · Slice {sliceIndex + 1}/
                 {Math.max(frames.length, series.frame_count)}
                 {activeFrame ? ` · z = ${activeFrame.ipp_z.toFixed(1)} mm` : ''} · W:{hudWw} L:
                 {hudWc}
@@ -2967,7 +3070,10 @@ export function DicomWorkspace({
                 </div>
               )}
               <div className="viewport-hud">
-                Secondary: {compareSeries?.modality ?? 'CMP'} ·{' '}
+                {activePriorMatch
+                  ? `Prior (${formatPriorDeltaLabel(activePriorMatch.deltaDays, activePriorMatch.studyDateIso)}): `
+                  : 'Secondary: '}
+                {compareSeries?.modality ?? 'CMP'} ·{' '}
                 {compareSeries?.series_description ?? ''} · Slice {compareSliceIndex + 1}/
                 {Math.max(compareFrames.length, compareSeries?.frame_count ?? 1)}
                 {compareFrames[compareSliceIndex]

@@ -1987,6 +1987,19 @@ dialog.upload-dialog.sql-dialog {
   font-weight: 700;
 }
 
+.prior-delta-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.15rem 0.55rem;
+  border-radius: 999px;
+  border: 1px solid #0284c7;
+  background-color: #0c4a6e;
+  color: #f0f9ff;
+  font-size: 0.74rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
 .protocol-status-note {
   color: #7dd3fc;
   font-size: 0.75rem;
