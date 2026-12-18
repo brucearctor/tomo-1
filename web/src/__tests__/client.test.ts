@@ -17,6 +17,7 @@ import {
   createFhirTask,
   createMeasurementSrDicom,
   createMeasurementSrDirect,
+  createSecondaryCapture,
   createSeriesPresentationState,
   createWebhookTarget,
   deleteSeries,
@@ -2023,6 +2024,65 @@ describe('DICOM Lance API helpers', () => {
       fetchImpl: async () => new Response('forbidden', { status: 403 }),
     });
     await expect(prefetchStudyPriors('1.2.3')).rejects.toBeInstanceOf(ApiForbiddenError);
+  });
+
+  it('createSecondaryCapture posts SC payload, encodes UIDs, and surfaces 401/403 errors', async () => {
+    const calls: Array<{ url: string; method?: string; body?: string }> = [];
+    configureApiClient({
+      fetchImpl: async (input, init) => {
+        calls.push({
+          url: String(input),
+          method: init?.method,
+          body: typeof init?.body === 'string' ? init.body : undefined,
+        });
+        return new Response(
+          JSON.stringify({
+            study_instance_uid: '1.2.3',
+            referenced_series_uid: '1.2.3.4',
+            sc_series_instance_uid: '2.25.100',
+            sc_sop_instance_uid: '2.25.200',
+            rows: 512,
+            columns: 512,
+            ingested_instances: 1,
+          }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } },
+        );
+      },
+    });
+
+    const sc = await createSecondaryCapture('1.2.3/a', '1.2.3/b', {
+      frame_index: 2,
+      series_description: 'Chest Key Snapshot',
+      window: '-600,1500',
+      banner_text: 'RUL NODULE',
+      boxes: [{ x: 10, y: 20, width: 32, height: 32, label: 'ROI' }],
+      deidentify: true,
+    });
+    expect(sc.sc_series_instance_uid).toBe('2.25.100');
+    expect(calls[0].url).toBe('/api/studies/1.2.3%2Fa/series/1.2.3%2Fb/secondary-capture');
+    expect(calls[0].method).toBe('POST');
+    expect(JSON.parse(calls[0].body ?? '{}')).toEqual({
+      frame_index: 2,
+      series_description: 'Chest Key Snapshot',
+      window: '-600,1500',
+      banner_text: 'RUL NODULE',
+      boxes: [{ x: 10, y: 20, width: 32, height: 32, label: 'ROI' }],
+      deidentify: true,
+    });
+
+    configureApiClient({
+      fetchImpl: async () => new Response('unauthorized', { status: 401 }),
+    });
+    await expect(createSecondaryCapture('1.2.3', '1.2.3.4')).rejects.toBeInstanceOf(
+      ApiUnauthorizedError,
+    );
+
+    configureApiClient({
+      fetchImpl: async () => new Response('forbidden', { status: 403 }),
+    });
+    await expect(createSecondaryCapture('1.2.3', '1.2.3.4')).rejects.toBeInstanceOf(
+      ApiForbiddenError,
+    );
   });
 
   afterEach(() => {

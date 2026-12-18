@@ -2737,4 +2737,124 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
     expect(storageCounts).toEqual({ local: 0, session: 0, cookies: '' });
     expect(errors).toEqual([]);
   });
+
+  test('displays DIMSE TLS & Prefetch telemetry pills and exports Secondary Capture (SC) with Axe WCAG 2.2 AA and Zero Browser Storage', async ({
+    page,
+  }) => {
+    await page.route('**/api/events*', (route) =>
+      route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+        },
+        body: 'event: connected\ndata: {"ok":true}\n\n',
+      }),
+    );
+
+    await page.route('**/api/stats', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          data_dir: '/tmp/mock',
+          embedder: 'local-multimodal-768',
+          dimse_enabled: true,
+          dimse_ae_title: 'DICOMLANCE',
+          dimse_port: 11112,
+          dimse_tls_enabled: true,
+          dimse_outbound_tls_enabled: true,
+          dimse_move_destinations: ['PACS_ARCHIVE'],
+          prefetch_enabled: true,
+          prefetch_source_ae: 'PACS_ARCHIVE',
+          blob_v2_kind_sample: 'Packed',
+          blob_v2_inline_threshold_bytes: 4096,
+          available_body_parts: ['CHEST'],
+          available_tags: ['baseline'],
+          series_dataset: {
+            exists: true,
+            version: 2,
+            row_count: 2,
+            fragment_count: 1,
+            storage_version: '2.2',
+            indexes: ['searchable_text_fts'],
+          },
+          frames_dataset: {
+            exists: true,
+            version: 2,
+            row_count: 1,
+            fragment_count: 1,
+            storage_version: '2.2',
+            indexes: ['frames_series_uid_btree'],
+          },
+        }),
+      }),
+    );
+
+    const scRequests: Array<Record<string, unknown>> = [];
+    await page.route('**/api/studies/*/series/*/secondary-capture', async (route) => {
+      const body = (route.request().postDataJSON() ?? {}) as Record<string, unknown>;
+      scRequests.push(body);
+      return route.fulfill({
+        status: 201,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          study_instance_uid: STUDY_UID,
+          referenced_series_uid: CT_SERIES_UID,
+          sc_series_instance_uid: '2.25.99887766',
+          sc_sop_instance_uid: '2.25.11223344',
+          rows: 512,
+          columns: 512,
+          ingested_instances: 1,
+        }),
+      });
+    });
+
+    const errors = collectErrors(page);
+    await page.goto('/');
+
+    await expect(page.getByText('DIMSE TLS :11112', { exact: true })).toBeVisible();
+    await expect(page.getByText('Prefetch: PACS_ARCHIVE', { exact: true })).toBeVisible();
+
+    const saveScButton = page.getByRole('button', { name: 'Save SC', exact: true });
+    await expect(saveScButton).toBeEnabled();
+    await saveScButton.click();
+
+    const scDialog = page.getByRole('dialog', {
+      name: /Create DICOM Secondary Capture/i,
+    });
+    await expect(scDialog).toBeVisible();
+    await scDialog.locator('#sc-series-desc').fill('E2E Key Snapshot');
+    await scDialog.locator('#sc-banner-text').fill('RUL NODULE');
+    await scDialog.getByLabel('Draw ROI bounding box overlay').check();
+    await scDialog.locator('#sc-box-label').fill('NODULE');
+    await scDialog.getByRole('button', { name: 'Create Secondary Capture' }).click();
+
+    await expect(scDialog.getByText('2.25.99887766')).toBeVisible();
+    await expect(scDialog.getByText(/512×512 RGB/i)).toBeVisible();
+    expect(scRequests).toHaveLength(1);
+    expect(scRequests[0]).toMatchObject({
+      frame_index: 0,
+      series_description: 'E2E Key Snapshot',
+      banner_text: 'RUL NODULE',
+      boxes: [{ x: 16, y: 16, width: 48, height: 48, label: 'NODULE' }],
+    });
+
+    const scA11y = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+      .options({ rules: { 'target-size': { enabled: true } } })
+      .analyze();
+    expect(scA11y.violations).toEqual([]);
+
+    await scDialog.getByRole('button', { name: 'Close' }).click();
+    await expect(scDialog).toBeHidden();
+
+    const storageCounts = await page.evaluate(() => ({
+      local: window.localStorage.length,
+      session: window.sessionStorage.length,
+      cookies: document.cookie,
+    }));
+    expect(storageCounts).toEqual({ local: 0, session: 0, cookies: '' });
+    expect(errors).toEqual([]);
+  });
 });

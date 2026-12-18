@@ -206,6 +206,8 @@ export interface StoreStats {
   dimse_enabled?: boolean;
   dimse_ae_title?: string | null;
   dimse_port?: number | null;
+  dimse_tls_enabled?: boolean;
+  dimse_outbound_tls_enabled?: boolean;
   dimse_move_destinations?: string[];
   webhooks_configured?: number;
   ups_auto_enqueue?: boolean;
@@ -1221,6 +1223,59 @@ export async function prefetchStudyPriors(
     throw new Error(`Prior-study prefetch failed (${res.status}): ${msg}`);
   }
   return (await res.json()) as PrefetchExecutionReport;
+}
+
+export interface ScBoundingBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  color_rgb?: [number, number, number];
+  label?: string;
+  thickness?: number;
+}
+
+export interface CreateSecondaryCaptureRequest {
+  sop_instance_uid?: string;
+  frame_index?: number;
+  series_description?: string;
+  series_number?: number;
+  window?: string;
+  viewport?: string;
+  banner_text?: string;
+  boxes?: ScBoundingBox[];
+  seed?: string;
+  deidentify?: boolean;
+}
+
+export interface CreateSecondaryCaptureResponse {
+  study_instance_uid: string;
+  referenced_series_uid: string;
+  sc_series_instance_uid: string;
+  sc_sop_instance_uid: string;
+  rows: number;
+  columns: number;
+  ingested_instances: number;
+}
+
+export async function createSecondaryCapture(
+  studyUid: string,
+  seriesUid: string,
+  req: CreateSecondaryCaptureRequest = {},
+): Promise<CreateSecondaryCaptureResponse> {
+  const res = await apiFetch(
+    `/api/studies/${encodeURIComponent(studyUid)}/series/${encodeURIComponent(seriesUid)}/secondary-capture`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req),
+    },
+  );
+  if (!res.ok) {
+    const msg = await res.text();
+    throw new Error(`Secondary capture export failed (${res.status}): ${msg}`);
+  }
+  return (await res.json()) as CreateSecondaryCaptureResponse;
 }
 
 export interface RetentionPolicyRequest {
