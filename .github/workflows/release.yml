@@ -174,9 +174,12 @@ jobs:
           - target: aarch64-apple-darwin
             runner: macos-latest
             os: macos
+            expected_mach_arch: arm64
           - target: x86_64-apple-darwin
-            runner: macos-15-intel
+            runner: macos-latest
             os: macos
+            expected_mach_arch: x86_64
+            cross: true
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
@@ -187,6 +190,9 @@ jobs:
 
       - name: Install system dependencies (macOS)
         if: matrix.os == 'macos'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: brew install protobuf
 
       - uses: dtolnay/rust-toolchain@stable
@@ -204,9 +210,32 @@ jobs:
           else
             VERSION_TAG="${GITHUB_REF_NAME}"
           fi
+          if [ "${{ matrix.os }}" = "macos" ]; then
+            export MACOSX_DEPLOYMENT_TARGET=11.0
+            export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+          fi
           cargo build --release --locked --bin tomo --target "${{ matrix.target }}"
           BIN_PATH="./target/${{ matrix.target }}/release/tomo"
-          "$BIN_PATH" --version
+          if [ "${{ matrix.os }}" = "macos" ]; then
+            ARCHS="$(lipo -archs "$BIN_PATH")"
+            echo "Built Mach-O archs: $ARCHS"
+            if [ "$ARCHS" != "${{ matrix.expected_mach_arch }}" ]; then
+              echo "ERROR: expected Mach-O arch '${{ matrix.expected_mach_arch }}', got '$ARCHS'" >&2
+              exit 1
+            fi
+            otool -L "$BIN_PATH" | tee /tmp/otool.txt
+            if tail -n +2 /tmp/otool.txt | grep -E '/opt/homebrew|/usr/local'; then
+              echo "ERROR: binary links against non-system Homebrew/usr-local dylib" >&2
+              exit 1
+            fi
+          fi
+          if [ "${{ matrix.cross }}" != "true" ]; then
+            "$BIN_PATH" --version
+          elif [ "${{ matrix.os }}" = "macos" ] && arch -x86_64 /usr/bin/true >/dev/null 2>&1; then
+            "$BIN_PATH" --version
+          else
+            file "$BIN_PATH"
+          fi
           rm -rf dist-stage
           mkdir -p dist-stage
           cp "$BIN_PATH" dist-stage/tomo
