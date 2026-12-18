@@ -4,6 +4,22 @@ All notable changes to **Tomo (`dicom-lance`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.19.0] - 2026-12-18
+
+### Added
+- **Prior-Study DIMSE Prefetch Engine (`src/prefetch.rs`, `src/dimse.rs`, `src/api.rs`, `src/cli.rs`, `src/auth.rs`, `src/metrics.rs`, `src/openapi.rs`, `src/webhooks.rs`, `deploy/helm/dicom-lance/`, `docs/DEPLOYMENT.md`, `web/`)**:
+  - Added automated and on-demand DIMSE `C-FIND`/`C-MOVE` prior-study retrieval (`--prefetch-auto`, `--prefetch-source-ae`, `--prefetch-move-dest-ae`, `--prefetch-max-priors`, `--prefetch-lookback-days`, `--prefetch-no-match-modality`, `--prefetch-no-match-body-part`), `POST /api/studies/{study}/prefetch` (`Annotate` role with `dry_run` preview), `"prefetch.completed"` webhook/SSE event, `study_prefetched` audit event, `dicom_lance_prefetch_runs_total` / `dicom_lance_prefetch_priors_moved_total` Prometheus metrics, Helm `prefetch.*` configuration, and the Workstation **Fetch Priors** modal.
+- **1-Click Longitudinal Compare Prior 2-Up Workflow (`web/src/cornerstone/priorPairing.ts`, `web/src/cornerstone/DicomWorkspace.tsx`, `web/src/App.tsx`, `web/src/__tests__/priorPairing.test.ts`, `web/e2e/viewer.spec.ts`)**:
+  - Added deterministic prior-series pairing (`selectBestPriorSeries`), a 1-click **Compare Prior** longitudinal 2-Up button, and comprehensive unit + Playwright E2E coverage.
+- **Workstation Secondary Capture (`SC`) Export Modal & Gateway/Prefetch Telemetry Pills (`web/src/api/client.ts`, `web/src/App.tsx`, `web/src/__tests__/client.test.ts`, `web/e2e/viewer.spec.ts`)**:
+  - Added the topbar **Save SC** button and native `<dialog>` export modal supporting optional burned-in bounding boxes (`POST /api/studies/{study}/series/{series}/secondary-capture`), `DIMSE TLS` and `Prefetch` topbar telemetry pills, and live `sc.created` SSE/webhook refresh.
+- **Bounded DIMSE Spool Memory & Inflight Backpressure (`src/spool.rs`, `src/cli.rs`, `deploy/helm/dicom-lance/`, `tests/integration_test.rs`)**:
+  - Added bounded assembled study history (`--spool-max-history-entries` / `SPOOL_MAX_HISTORY_ENTRIES`) and atomic inflight byte caps (`--spool-max-inflight-bytes` / `SPOOL_MAX_INFLIGHT_BYTES`, Helm `dimse.spool.*`).
+
+### Changed
+- **Accelerated & Hardened Multi-Arch Release Pipeline (`.github/workflows/release.yml`)**:
+  - Cross-compiled `x86_64-apple-darwin` CLI binaries on Apple Silicon (`macos-latest`) with `MACOSX_DEPLOYMENT_TARGET=11.0`, `SDKROOT`, `lipo -archs` exact-arch verification, `otool -L` checks rejecting `/opt/homebrew` and `/usr/local` dylibs, Homebrew auto-update disabled, and hardened release artifact retention & completeness checks.
+
 ## [0.18.0] - 2026-12-14
 
 ### Added

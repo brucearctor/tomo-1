@@ -8,7 +8,7 @@
 
 ## 1. Docker Compose (Single-Host)
 
-Start the server with the published image (`ghcr.io/opentomo/tomo:0.18.0`) and a persistent named Docker volume mounted at `/data`:
+Start the server with the published image (`ghcr.io/opentomo/tomo:0.19.0`) and a persistent named Docker volume mounted at `/data`:
 
 ```bash
 docker compose up -d
@@ -56,7 +56,7 @@ helm upgrade --install tomo ./deploy/helm/dicom-lance \
   --set ingress.enabled=true
 
 # Or directly from GHCR OCI registry on tagged releases:
-# helm upgrade --install tomo oci://ghcr.io/opentomo/charts/tomo --version 0.18.0
+# helm upgrade --install tomo oci://ghcr.io/opentomo/charts/tomo --version 0.19.0
 ```
 
 ### Key Manifest Design Decisions
@@ -116,7 +116,7 @@ curl -sf -X POST -H "Authorization: Bearer $API_TOKEN" \
 - **Authentication, Scoped RBAC & OIDC/JWKS SSO**: Configure static Bearer tokens via `API_TOKEN` (legacy `admin`), or role-scoped `API_TOKEN_READ`, `API_TOKEN_ANNOTATE`, and `API_TOKEN_ADMIN` (`--api-token-read`, `--api-token-annotate`, `--api-token-admin`), and/or enable asymmetric JWT verification via `OIDC_ISSUER` (`--oidc-issuer`), optional `OIDC_AUDIENCE` (`--oidc-audience`), optional `OIDC_JWKS_URL`, `OIDC_ROLE_CLAIM` (dotted or URL-namespaced claim path such as `realm_access.roles`, default `roles`), `OIDC_DEFAULT_ROLE`, and `OIDC_JWKS_TTL_SECS`. Static tokens and OIDC JWTs work simultaneously: `read` permits searches, QIDO/WADO-RS reads, OpenAPI schema inspection, cohort exports, and `/metrics`; `annotate` adds cohort tagging, bulk tagging, study PACS routing, measurement SR creation, and STOW-RS; `admin` adds study/series deletion, ingest, compaction/re-embedding/retention, cache invalidation, and `GET /api/audit`.
 - **Structured & Durable Audit Logs**: Security and lifecycle events (`auth_failure`, `auth_forbidden`, `directory_ingest_blocked`, `ingest`, `study_deleted`, `series_deleted`, `study_archive_export`, `series_archive_export`, `study_routed`, `study_prefetched`, `retention_policy_run`, `lance_compaction`, `lance_reembed`, `async_maintenance_job`, `series_tags_updated`, `bulk_tags_updated`, `webhook_registered`, `webhook_deleted`, `webhook_tested`, `dimse_association`, `dimse_command`) emit to the `tracing` target `"audit"` without logging PHI or raw tokens (`RUST_LOG=info,audit=info`). When `AUDIT_LOG_PATH` (`--audit-log`) is configured, events also append to a SHA-256 hash-chained NDJSON file queryable and verifiable via Admin `GET /api/audit`.
 - **Signed Event Webhooks (`WEBHOOK_URL`, `WEBHOOK_SECRET`, `WEBHOOK_EVENTS`)**: Configure at startup (`--webhook-url`, `--webhook-secret`, `--webhook-events`) or dynamically via Admin `GET/POST /api/webhooks`, `DELETE /api/webhooks/{id}`, and `POST /api/webhooks/{id}/test` (or the Workstation **Webhooks** modal). Dispatches asynchronous HTTP `POST` events (`study.ingested`, `study.assembled`, `prefetch.completed`, `sr.created`, `seg.imported`, `gsps.created`, `sc.created`, `inference.completed`, `workitem.created`, `workitem.updated`, `study.deleted`, `series.deleted`, `retention.completed`, `webhook.test`) with exponential backoff retries, optional `X-Tomo-Signature-256: sha256=<hex>` HMAC-SHA256 signatures, and `dicom_lance_webhook_deliveries_total` telemetry.
-- **Live Server-Sent Events (`GET /api/events`)**: Streams real-time event notifications (`connected`, `study.ingested`, `study.assembled`, `prefetch.completed`, `sr.created`, `seg.imported`, `gsps.created`, `inference.completed`, `workitem.created`, `workitem.updated`, `study.deleted`, `series.deleted`, `tags.updated`, `retention.completed`) with `dicom_lance_sse_clients_active` and `dicom_lance_sse_events_sent_total` Prometheus metrics.
+- **Live Server-Sent Events (`GET /api/events`)**: Streams real-time event notifications (`connected`, `study.ingested`, `study.assembled`, `prefetch.completed`, `sr.created`, `seg.imported`, `gsps.created`, `sc.created`, `inference.completed`, `workitem.created`, `workitem.updated`, `study.deleted`, `series.deleted`, `tags.updated`, `retention.completed`) with `dicom_lance_sse_clients_active` and `dicom_lance_sse_events_sent_total` Prometheus metrics.
 - **Prior-Study Prefetch (`C-FIND`/`C-MOVE`) (`PREFETCH_*`, `POST /api/studies/{study}/prefetch`)**: Pull relevant prior studies automatically on ingest (`--prefetch-auto` / `PREFETCH_AUTO`, `--prefetch-source-ae` / `PREFETCH_SOURCE_AE` matching an AE in `DIMSE_MOVE_DESTINATIONS`, `--prefetch-move-dest-ae` / `PREFETCH_MOVE_DEST_AE`, `--prefetch-max-priors` / `PREFETCH_MAX_PRIORS`, `--prefetch-lookback-days` / `PREFETCH_LOOKBACK_DAYS`, `--prefetch-no-match-modality` / `PREFETCH_MATCH_MODALITY`, `--prefetch-no-match-body-part` / `PREFETCH_MATCH_BODY_PART`) or on demand via `POST /api/studies/{study}/prefetch` (`annotate` role, supports `dry_run: true` preview) and the Workstation **Fetch Priors** modal. Also configurable in Helm via `prefetch.*` and `dimse.spool.*` (`values.yaml`).
 - **DICOMweb UPS-RS Worklist & HL7 FHIR R4 `Task` Sync (`--ups-auto-enqueue`, `--ups-auto-label`, `--ups-worklist-path`)**: Configure automated `SCHEDULED` AI/clinical workitem creation on study ingest (`UPS_AUTO_ENQUEUE`, `UPS_AUTO_LABEL`, `UPS_WORKLIST_PATH`, or Helm `ups.*`), managed bidirectionally via `/dicomweb/workitems*`, `/api/workitems*`, and HL7 FHIR R4 `GET/POST /fhir/Task` & `GET/PUT /fhir/Task/{id}`.
 - **Interactive AI Inference Runner (`--inference-url`, `--inference-token`)**: Built-in CPU lesion/tissue segmentation models are always enabled via `GET /api/inference/models` and `POST /api/studies/{study}/series/{series}/inference`; optionally configure a remote HTTP NIfTI inference worker with `INFERENCE_URL` (`--inference-url`), `INFERENCE_TOKEN` (`--inference-token`), or Helm `inference.url` / `inference.token`.
@@ -145,13 +145,13 @@ curl -sf -X POST -H "Authorization: Bearer $API_TOKEN" \
 docker pull ghcr.io/opentomo/tomo:latest
 
 # Or verify and extract a prebuilt tomo CLI binary (example: Linux arm64)
-curl -fsSLO https://github.com/opentomo/tomo/releases/download/v0.18.0/tomo-v0.18.0-aarch64-unknown-linux-gnu.tar.gz
-curl -fsSLO https://github.com/opentomo/tomo/releases/download/v0.18.0/tomo-v0.18.0-SHA256SUMS.txt
-sha256sum -c tomo-v0.18.0-SHA256SUMS.txt --ignore-missing
-tar -xzf tomo-v0.18.0-aarch64-unknown-linux-gnu.tar.gz -C /usr/local/bin tomo
+curl -fsSLO https://github.com/opentomo/tomo/releases/download/v0.19.0/tomo-v0.19.0-aarch64-unknown-linux-gnu.tar.gz
+curl -fsSLO https://github.com/opentomo/tomo/releases/download/v0.19.0/tomo-v0.19.0-SHA256SUMS.txt
+sha256sum -c tomo-v0.19.0-SHA256SUMS.txt --ignore-missing
+tar -xzf tomo-v0.19.0-aarch64-unknown-linux-gnu.tar.gz -C /usr/local/bin tomo
 
 # Or build the container locally with zero emulation
-docker build -t dicom-lance:0.18.0 .
+docker build -t dicom-lance:0.19.0 .
 ```
 
 The container image provides both `/usr/local/bin/dicom-lance` and `/usr/local/bin/tomo` (symlinked aliases), so either CLI name works seamlessly.
