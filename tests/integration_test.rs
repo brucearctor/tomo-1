@@ -11964,3 +11964,184 @@ async fn test_acquisition_metadata_search_facets_and_stats() {
         .unwrap();
     assert_eq!(sqli_res.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn test_gateway_status_api_spool_peers_and_redaction() {
+    let tmp = TempDir::new().unwrap();
+    let lance_dir = tmp.path().join("lance");
+    let spool_dir = tmp.path().join("spool");
+    let phantom_dir = tmp.path().join("phantoms");
+    let store = Arc::new(DicomLanceStore::new(&lance_dir));
+    let metrics = Arc::new(AppMetrics::new());
+    let jobs = Arc::new(dicom_lance::jobs::JobManager::new());
+    let audit = Arc::new(dicom_lance::audit::AuditSink::noop());
+    let webhooks = Arc::new(dicom_lance::webhooks::WebhookDispatcher::new(
+        Vec::new(),
+        Arc::clone(&metrics),
+    ));
+
+    let spooler = dicom_lance::spool::StudySpooler::open(
+        dicom_lance::spool::SpoolConfig {
+            spool_dir,
+            ingest_mode: dicom_lance::spool::IngestMode::Both,
+            grace_ms: 60_000,
+            idle_debounce_ms: 60_000,
+            max_study_wait_ms: 120_000,
+            scan_interval_ms: 60_000,
+            deid: None,
+            max_history_entries: 16,
+            max_inflight_bytes: 64 * 1024 * 1024,
+        },
+        Some(Arc::clone(&store)),
+        Some(Arc::clone(&webhooks)),
+        Some(Arc::clone(&metrics)),
+    )
+    .unwrap();
+
+    let phantom_files = dicom_lance::phantom::generate_phantom_dicom_files(&phantom_dir).unwrap();
+    let ct_files: Vec<_> = phantom_files
+        .into_iter()
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|s| s.starts_with("ct_"))
+        })
+        .take(2)
+        .collect();
+    assert_eq!(ct_files.len(), 2);
+
+    let mut cfg = ServerConfig {
+        dimse_ae_title: Some("TOMO_GW".to_string()),
+        dimse_port: Some(11112),
+        dimse_strict_ae: true,
+        dimse_tls_enabled: true,
+        dimse_mtls_enabled: true,
+        dimse_allowed_calling_aes: vec!["CT_SCANNER_01".to_string()],
+        ingest_mode: dicom_lance::spool::IngestMode::Both,
+        ..ServerConfig::default()
+    };
+    cfg.dimse_move_destinations
+        .insert("PLAIN_PACS".to_string(), "10.0.0.10:104".to_string());
+    cfg.dimse_move_destinations
+        .insert("TLS_PACS".to_string(), "tls://10.0.0.11:2762".to_string());
+    cfg.dimse_move_destinations.insert(
+        "STOW_HTTP".to_string(),
+        "stow://user:s3cr3t@10.0.0.20:8080/dicomweb/studies".to_string(),
+    );
+    cfg.dimse_move_destinations.insert(
+        "STOW_HTTPS".to_string(),
+        "stows://alice:hunter2@ai.example.org/dicomweb/studies".to_string(),
+    );
+    cfg.prefetch.enabled = true;
+    cfg.prefetch.source_ae = Some("TLS_PACS".to_string());
+    cfg.prefetch.policy.max_priors = 3;
+    cfg.prefetch.policy.lookback_days = 365;
+
+    let app = dicom_lance::api::build_router_with_gateway_services(
+        Arc::clone(&store),
+        None,
+        cfg,
+        Arc::clone(&metrics),
+        jobs,
+        audit,
+        webhooks,
+        Some(Arc::clone(&spooler)),
+    );
+
+    // 1. Accept 2 CT slices into the spool without releasing association -> verify live inflight state
+    for (idx, path) in ct_files.iter().enumerate() {
+        let bytes = std::fs::read(path).unwrap();
+        spooler
+            .accept_sop(dicom_lance::spool::SopEnvelope {
+                sop_class_uid: "1.2.840.10008.5.1.4.1.1.2".to_string(),
+                sop_instance_uid: format!("{}.{}", dicom_lance::phantom::CT_SERIES_UID, idx + 1),
+                transfer_syntax_uid: "1.2.840.10008.1.2.1".to_string(),
+                study_instance_uid: Some(dicom_lance::phantom::CT_STUDY_UID.to_string()),
+                series_instance_uid: Some(dicom_lance::phantom::CT_SERIES_UID.to_string()),
+                calling_ae: Some("CT_SCANNER_01".to_string()),
+                called_ae: Some("TOMO_GW".to_string()),
+                association_id: Some(7),
+                payload: dicom_lance::spool::SpoolPayload::Part10Bytes(bytes::Bytes::from(bytes)),
+            })
+            .await
+            .unwrap();
+    }
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/gateway/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body_bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let body_str = String::from_utf8(body_bytes.to_vec()).unwrap();
+    assert!(
+        !body_str.contains(dicom_lance::phantom::CT_STUDY_UID),
+        "raw StudyInstanceUID must never leak in /api/gateway/status"
+    );
+    assert!(
+        !body_str.contains("s3cr3t") && !body_str.contains("hunter2"),
+        "STOW-RS URL credentials must be stripped from /api/gateway/status"
+    );
+    let json: serde_json::Value = serde_json::from_str(&body_str).unwrap();
+    assert_eq!(json["dimse_mtls_enabled"], true);
+    assert_eq!(json["dimse_strict_ae"], true);
+    assert_eq!(json["ingest_mode"], "both");
+    assert_eq!(json["spool"]["enabled"], true);
+    assert_eq!(json["spool"]["inflight_studies_count"], 1);
+    assert!(json["spool"]["inflight_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(json["spool"]["inflight_studies"][0]["sop_count"], 2);
+    assert_eq!(
+        json["spool"]["inflight_studies"][0]["calling_aes"],
+        serde_json::json!(["CT_SCANNER_01"])
+    );
+
+    let peers = json["peers"].as_array().unwrap();
+    let find_peer = |ae: &str| peers.iter().find(|p| p["ae_title"] == ae).unwrap();
+    assert_eq!(find_peer("PLAIN_PACS")["protocol"], "dimse");
+    assert_eq!(find_peer("PLAIN_PACS")["supports_prefetch"], true);
+    assert_eq!(find_peer("TLS_PACS")["protocol"], "dimse_tls");
+    assert_eq!(find_peer("TLS_PACS")["tls_enabled"], true);
+    assert_eq!(find_peer("STOW_HTTP")["protocol"], "stow_rs");
+    assert_eq!(find_peer("STOW_HTTP")["supports_prefetch"], false);
+    assert_eq!(
+        find_peer("STOW_HTTP")["endpoint"],
+        "http://10.0.0.20:8080/dicomweb/studies"
+    );
+    assert_eq!(find_peer("STOW_HTTPS")["protocol"], "stow_rs_tls");
+    assert_eq!(
+        find_peer("STOW_HTTPS")["endpoint"],
+        "https://ai.example.org/dicomweb/studies"
+    );
+
+    // 2. Force-flush spooler -> verify inflight drops to 0 and recent_assemblies populates
+    let flushed = spooler.flush_all().await.unwrap();
+    assert_eq!(flushed.len(), 1);
+
+    let res2 = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/gateway/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res2.status(), StatusCode::OK);
+    let json2: serde_json::Value =
+        serde_json::from_slice(&res2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(json2["spool"]["inflight_studies_count"], 0);
+    assert_eq!(json2["spool"]["assembled_history_entries"], 1);
+    let recent = json2["spool"]["recent_assemblies"].as_array().unwrap();
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent[0]["sop_count"], 2);
+    assert_eq!(recent[0]["modalities"], serde_json::json!(["CT"]));
+    assert_eq!(recent[0]["calling_aes"], serde_json::json!(["CT_SCANNER_01"]));
+
+    spooler.shutdown().await.unwrap();
+}

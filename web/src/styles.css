@@ -2373,7 +2373,7 @@ dialog.upload-dialog.sql-dialog {
 
 .series-acq-sub {
   font-size: 0.72rem;
-  color: #93c5fd;
+  color: var(--badge-text);
   line-height: 1.25;
 }
 
@@ -2391,7 +2391,7 @@ dialog.upload-dialog.sql-dialog {
   margin: 0;
   font-size: 0.78rem;
   font-weight: 600;
-  color: #cbd5e1;
+  color: var(--text-muted);
   text-transform: uppercase;
   letter-spacing: 0.04em;
 }
@@ -2412,13 +2412,13 @@ dialog.upload-dialog.sql-dialog {
 
 .acq-spec-item dt {
   font-size: 0.68rem;
-  color: #94a3b8;
+  color: var(--text-muted);
 }
 
 .acq-spec-item dd {
   margin: 0;
   font-size: 0.76rem;
-  color: #f1f5f9;
+  color: var(--text-primary);
   word-break: break-word;
 }
 
@@ -2442,7 +2442,7 @@ dialog.upload-dialog.sql-dialog {
   text-align: start;
   font-size: 0.85rem;
   font-weight: 600;
-  color: #e2e8f0;
+  color: var(--text-primary);
   padding: 0.4rem 0.5rem;
 }
 
@@ -2488,31 +2488,198 @@ dialog.upload-dialog.sql-dialog {
 
   .responsive-acq-table td:nth-child(2)::before {
     content: var(--label-2) ": ";
-    color: #94a3b8;
+    color: var(--text-muted);
     font-weight: 600;
   }
 
   .responsive-acq-table td:nth-child(3)::before {
     content: var(--label-3) ": ";
-    color: #94a3b8;
+    color: var(--text-muted);
     font-weight: 600;
   }
 
   .responsive-acq-table td:nth-child(4)::before {
     content: var(--label-4) ": ";
-    color: #94a3b8;
+    color: var(--text-muted);
     font-weight: 600;
   }
 
   .responsive-acq-table td:nth-child(5)::before {
     content: var(--label-5) ": ";
-    color: #94a3b8;
+    color: var(--text-muted);
     font-weight: 600;
   }
 
   .responsive-acq-table td:nth-child(6)::before {
     content: var(--label-6) ": ";
-    color: #94a3b8;
+    color: var(--text-muted);
+    font-weight: 600;
+  }
+}
+
+.gateway-section {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.gateway-meter {
+  width: 100%;
+  height: 0.45rem;
+  accent-color: var(--brand);
+  margin-top: 0.2rem;
+}
+
+.gateway-proto-badge {
+  display: inline-block;
+  padding: 0.12rem 0.45rem;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-color);
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.gateway-proto-tls {
+  background-color: var(--badge-bg);
+  border-color: var(--brand);
+  color: var(--badge-text);
+}
+
+.responsive-gateway-table,
+.responsive-gateway-inflight-table,
+.responsive-gateway-recent-table {
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+.responsive-gateway-table {
+  --label-2: "Protocol";
+  --label-3: "Endpoint";
+  --label-4: "Prefetch";
+}
+
+.responsive-gateway-inflight-table {
+  --label-2: "SOPs";
+  --label-3: "Assocs";
+  --label-4: "Age / Idle";
+  --label-5: "Calling AEs";
+}
+
+.responsive-gateway-recent-table {
+  --label-2: "Mode";
+  --label-3: "SOPs";
+  --label-4: "Series";
+  --label-5: "Modalities";
+  --label-6: "Calling AEs";
+  --label-7: "Receives";
+}
+
+.responsive-gateway-table caption,
+.responsive-gateway-inflight-table caption,
+.responsive-gateway-recent-table caption {
+  text-align: start;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  padding: 0.4rem 0.5rem;
+}
+
+.responsive-gateway-table thead,
+.responsive-gateway-inflight-table thead,
+.responsive-gateway-recent-table thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+}
+
+.responsive-gateway-table tbody th,
+.responsive-gateway-inflight-table tbody th,
+.responsive-gateway-recent-table tbody th {
+  position: sticky;
+  inset-inline-start: 0;
+  background-color: var(--bg-surface);
+}
+
+@container (width < 560px) {
+  .responsive-gateway-table,
+  .responsive-gateway-table thead,
+  .responsive-gateway-table tbody,
+  .responsive-gateway-table tr,
+  .responsive-gateway-table th,
+  .responsive-gateway-table td,
+  .responsive-gateway-inflight-table,
+  .responsive-gateway-inflight-table thead,
+  .responsive-gateway-inflight-table tbody,
+  .responsive-gateway-inflight-table tr,
+  .responsive-gateway-inflight-table th,
+  .responsive-gateway-inflight-table td,
+  .responsive-gateway-recent-table,
+  .responsive-gateway-recent-table thead,
+  .responsive-gateway-recent-table tbody,
+  .responsive-gateway-recent-table tr,
+  .responsive-gateway-recent-table th,
+  .responsive-gateway-recent-table td {
+    display: block;
+  }
+
+  .responsive-gateway-table thead,
+  .responsive-gateway-inflight-table thead,
+  .responsive-gateway-recent-table thead {
+    display: none;
+  }
+
+  .responsive-gateway-table tr,
+  .responsive-gateway-inflight-table tr,
+  .responsive-gateway-recent-table tr {
+    margin-block-end: 0.75rem;
+    border: 1px solid var(--border-color);
+    border-radius: 0.4rem;
+    padding: 0.25rem;
+  }
+
+  .responsive-gateway-table td:nth-child(2)::before,
+  .responsive-gateway-inflight-table td:nth-child(2)::before,
+  .responsive-gateway-recent-table td:nth-child(2)::before {
+    content: var(--label-2) ": ";
+    color: var(--text-muted);
+    font-weight: 600;
+  }
+
+  .responsive-gateway-table td:nth-child(3)::before,
+  .responsive-gateway-inflight-table td:nth-child(3)::before,
+  .responsive-gateway-recent-table td:nth-child(3)::before {
+    content: var(--label-3) ": ";
+    color: var(--text-muted);
+    font-weight: 600;
+  }
+
+  .responsive-gateway-table td:nth-child(4)::before,
+  .responsive-gateway-inflight-table td:nth-child(4)::before,
+  .responsive-gateway-recent-table td:nth-child(4)::before {
+    content: var(--label-4) ": ";
+    color: var(--text-muted);
+    font-weight: 600;
+  }
+
+  .responsive-gateway-inflight-table td:nth-child(5)::before,
+  .responsive-gateway-recent-table td:nth-child(5)::before {
+    content: var(--label-5) ": ";
+    color: var(--text-muted);
+    font-weight: 600;
+  }
+
+  .responsive-gateway-recent-table td:nth-child(6)::before {
+    content: var(--label-6) ": ";
+    color: var(--text-muted);
+    font-weight: 600;
+  }
+
+  .responsive-gateway-recent-table td:nth-child(7)::before {
+    content: var(--label-7) ": ";
+    color: var(--text-muted);
     font-weight: 600;
   }
 }

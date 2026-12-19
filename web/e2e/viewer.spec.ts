@@ -3050,4 +3050,147 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
     expect(storageCounts).toEqual({ local: 0, session: 0, cookies: '' });
     expect(errors).toEqual([]);
   });
+
+  test('opens Gateway & Spool Observability modal showing live spool, peers, and telemetry with Axe WCAG 2.2 AA and Zero Browser Storage', async ({
+    page,
+  }) => {
+    let gatewayFetches = 0;
+    await page.route('**/api/events*', (route) =>
+      route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+        },
+        body: 'event: connected\ndata: {"ok":true}\n\n',
+      }),
+    );
+
+    await page.route('**/api/gateway/status', (route) => {
+      gatewayFetches += 1;
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          dimse_enabled: true,
+          dimse_ae_title: 'TOMO_GW',
+          dimse_port: 11112,
+          dimse_strict_ae: true,
+          dimse_tls_enabled: true,
+          dimse_mtls_enabled: true,
+          dimse_outbound_tls_enabled: true,
+          dimse_allowed_calling_aes: ['CT_SCANNER_01'],
+          ingest_mode: 'both',
+          prefetch_enabled: true,
+          prefetch_source_ae: 'PACS_ARCHIVE',
+          prefetch_move_destination_ae: 'TOMO_GW',
+          prefetch_max_priors: 3,
+          prefetch_lookback_days: 365,
+          prefetch_match_modality: true,
+          prefetch_match_body_part: true,
+          peers: [
+            {
+              ae_title: 'PACS_ARCHIVE',
+              protocol: 'dimse_tls',
+              endpoint: 'tls://10.0.0.10:2762',
+              tls_enabled: true,
+              supports_prefetch: true,
+            },
+            {
+              ae_title: 'CLOUD_STOW',
+              protocol: 'stow_rs_tls',
+              endpoint: 'https://lakehouse.example.org/dicomweb/studies',
+              tls_enabled: true,
+              supports_prefetch: false,
+            },
+          ],
+          spool: {
+            enabled: true,
+            ingest_mode: 'both',
+            spool_dir: '/data/spool',
+            grace_ms: 500,
+            idle_debounce_ms: 5000,
+            max_study_wait_ms: 60000,
+            inflight_bytes: 13107200,
+            max_inflight_bytes: 536870912,
+            inflight_utilization_pct: 2.4,
+            inflight_studies_count: 1,
+            inflight_studies: [
+              {
+                study_uid_sha256: 'abcdef0123456789deadbeef00001111',
+                sop_count: 24,
+                active_associations: 1,
+                age_ms: 1200,
+                idle_ms: 80,
+                released: false,
+                calling_aes: ['CT_SCANNER_01'],
+              },
+            ],
+            assembled_history_entries: 4,
+            max_history_entries: 10000,
+            recent_assemblies: [
+              {
+                study_uid_sha256: '99887766554433221100aabbccddeeff',
+                ingest_mode: 'both',
+                sop_count: 64,
+                series_count: 2,
+                modalities: ['CT', 'SR'],
+                calling_aes: ['CT_SCANNER_01'],
+                receive_count: 1,
+                is_duplicate_resend: false,
+                lance_series_ingested: 2,
+                lance_frames_ingested: 64,
+                assembled_at_micros: 1730000000000000,
+              },
+            ],
+          },
+          telemetry: {
+            dimse_associations_active: 1,
+            dimse_associations_accepted: 12,
+            dimse_associations_rejected: 2,
+            study_routes_total: 5,
+            stow_pushes_total: 3,
+            prefetch_runs_total: 4,
+            prefetch_priors_moved_total: 7,
+          },
+        }),
+      });
+    });
+
+    const errors = collectErrors(page);
+    await page.goto('/');
+
+    await page.getByRole('button', { name: 'Gateway', exact: true }).click();
+    const gwDialog = page.getByRole('dialog', { name: /Gateway & Spool Observability/i });
+    await expect(gwDialog).toBeVisible();
+
+    await expect(gwDialog.getByText('DIMSE mTLS :11112')).toBeVisible();
+    await expect(gwDialog.getByText('12.5 MiB / 512.0 MiB')).toBeVisible();
+    await expect(gwDialog.getByText('PACS_ARCHIVE', { exact: true })).toBeVisible();
+    await expect(gwDialog.getByText('DIMSE TLS', { exact: true })).toBeVisible();
+    await expect(gwDialog.getByText('CLOUD_STOW', { exact: true })).toBeVisible();
+    await expect(gwDialog.getByText('STOW-RS TLS', { exact: true })).toBeVisible();
+    await expect(gwDialog.getByText('abcdef0123456789')).toBeVisible();
+    await expect(gwDialog.getByText('9988776655443322')).toBeVisible();
+
+    await gwDialog.getByRole('button', { name: 'Refresh' }).click();
+    await expect.poll(() => gatewayFetches).toBeGreaterThanOrEqual(2);
+
+    const gwA11y = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+      .options({ rules: { 'target-size': { enabled: true } } })
+      .analyze();
+    expect(gwA11y.violations).toEqual([]);
+
+    await gwDialog.getByRole('button', { name: 'Close' }).click();
+    await expect(gwDialog).toBeHidden();
+
+    const storageCounts = await page.evaluate(() => ({
+      local: window.localStorage.length,
+      session: window.sessionStorage.length,
+      cookies: document.cookie,
+    }));
+    expect(storageCounts).toEqual({ local: 0, session: 0, cookies: '' });
+    expect(errors).toEqual([]);
+  });
 });

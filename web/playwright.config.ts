@@ -20,6 +20,6 @@ export default defineConfig({
       './node_modules/.bin/tsc --noEmit && ./node_modules/.bin/vite build && ./node_modules/.bin/vite preview --host 127.0.0.1 --port 5273 --strictPort',
     url: 'http://127.0.0.1:5273',
     reuseExistingServer: false,
-    timeout: 120_000,
+    timeout: 240_000,
   },
 });

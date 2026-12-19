@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+
 use crate::store::StoreStats;
 
 pub const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
@@ -93,6 +95,7 @@ pub fn classify_http_route(path: &str) -> &'static str {
             }
         }
         "/api/webhooks" => "/api/webhooks",
+        "/api/gateway/status" => "/api/gateway/status",
         p if p.starts_with("/api/webhooks/") => {
             if p.ends_with("/test") {
                 "/api/webhooks/{id}/test"
@@ -251,6 +254,17 @@ impl Drop for SseClientGuard {
             .sse_clients_active
             .fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GatewayMetricsSnapshot {
+    pub dimse_associations_active: i64,
+    pub dimse_associations_accepted: u64,
+    pub dimse_associations_rejected: u64,
+    pub study_routes_total: u64,
+    pub stow_pushes_total: u64,
+    pub prefetch_runs_total: u64,
+    pub prefetch_priors_moved_total: u64,
 }
 
 #[derive(Debug)]
@@ -542,6 +556,34 @@ impl AppMetrics {
         if priors_moved > 0 {
             self.prefetch_priors_moved_total
                 .fetch_add(priors_moved, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns a live snapshot of DIMSE, routing, STOW-RS, and prefetch counters.
+    pub fn gateway_snapshot(&self) -> GatewayMetricsSnapshot {
+        let study_routes_total = self
+            .study_routes
+            .read()
+            .map(|m| m.values().copied().sum())
+            .unwrap_or(0);
+        let stow_pushes_total = self
+            .stow_pushes_total
+            .read()
+            .map(|m| m.values().copied().sum())
+            .unwrap_or(0);
+        let prefetch_runs_total = self
+            .prefetch_runs_total
+            .read()
+            .map(|m| m.values().copied().sum())
+            .unwrap_or(0);
+        GatewayMetricsSnapshot {
+            dimse_associations_active: self.dimse_assoc_active.load(Ordering::Relaxed),
+            dimse_associations_accepted: self.dimse_assoc_accepted_total.load(Ordering::Relaxed),
+            dimse_associations_rejected: self.dimse_assoc_rejected_total.load(Ordering::Relaxed),
+            study_routes_total,
+            stow_pushes_total,
+            prefetch_runs_total,
+            prefetch_priors_moved_total: self.prefetch_priors_moved_total.load(Ordering::Relaxed),
         }
     }
 

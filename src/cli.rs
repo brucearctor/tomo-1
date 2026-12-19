@@ -3,9 +3,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::api::{
-    parse_cors_origins, serve_with_config_metrics_audit_webhooks_and_shutdown, ServerConfig,
-};
+use crate::api::{parse_cors_origins, ServerConfig};
 use crate::audit::AuditSink;
 use crate::auth::{OidcConfig, Role};
 use crate::deid::{DeidConfig, DeidPolicyFile, DeidProfile};
@@ -1244,6 +1242,16 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    let allowed_calling_aes: Option<BTreeSet<String>> = if dimse_allowed_calling_raw.is_empty() {
+        None
+    } else {
+        let mut set = BTreeSet::new();
+        for raw in &dimse_allowed_calling_raw {
+            set.insert(validate_ae_title(raw)?);
+        }
+        Some(set)
+    };
+
     let server_config = ServerConfig {
         api_token,
         read_tokens,
@@ -1255,9 +1263,16 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         deid: deid.clone(),
         dimse_ae_title: validated_ae.clone(),
         dimse_port,
+        dimse_strict_ae,
         dimse_tls_enabled: dimse_tls.is_some(),
+        dimse_mtls_enabled: dimse_tls.as_ref().is_some_and(|t| t.client_ca_path.is_some()),
         dimse_outbound_tls: dimse_outbound_tls.clone(),
+        dimse_allowed_calling_aes: allowed_calling_aes
+            .as_ref()
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default(),
         dimse_move_destinations: dimse_move_dests.clone(),
+        ingest_mode,
         audit_log_path,
         webhooks: webhooks_cfg,
         ups_auto_enqueue,
@@ -1336,16 +1351,6 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let _ = sig_tx.send(true);
     });
 
-    let allowed_calling_aes: Option<BTreeSet<String>> = if dimse_allowed_calling_raw.is_empty() {
-        None
-    } else {
-        let mut set = BTreeSet::new();
-        for raw in &dimse_allowed_calling_raw {
-            set.insert(validate_ae_title(raw)?);
-        }
-        Some(set)
-    };
-
     let active_spooler: Option<Arc<StudySpooler>> =
         if dimse_port.is_some() && (spool_dir.is_some() || ingest_mode != IngestMode::Lance) {
             let resolved_spool_dir = spool_dir.clone().unwrap_or_else(|| {
@@ -1421,7 +1426,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let addr = SocketAddr::new(host, port);
-    let serve_res = serve_with_config_metrics_audit_webhooks_and_shutdown(
+    let serve_res = crate::api::serve_with_gateway_services(
         addr,
         store_arc,
         Some(static_dir),
@@ -1431,6 +1436,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         jobs,
         audit,
         webhooks,
+        active_spooler.clone(),
         shutdown_rx,
     )
     .await;

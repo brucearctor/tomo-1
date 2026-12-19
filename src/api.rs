@@ -130,9 +130,13 @@ pub struct ServerConfig {
     pub deid: DeidConfig,
     pub dimse_ae_title: Option<String>,
     pub dimse_port: Option<u16>,
+    pub dimse_strict_ae: bool,
     pub dimse_tls_enabled: bool,
+    pub dimse_mtls_enabled: bool,
     pub dimse_outbound_tls: Option<crate::dimse::DimseOutboundTlsConfig>,
+    pub dimse_allowed_calling_aes: Vec<String>,
     pub dimse_move_destinations: BTreeMap<String, String>,
+    pub ingest_mode: crate::spool::IngestMode,
     pub audit_log_path: Option<PathBuf>,
     pub webhooks: Vec<WebhookTargetConfig>,
     pub ups_auto_enqueue: bool,
@@ -174,9 +178,13 @@ impl Default for ServerConfig {
             deid: DeidConfig::default(),
             dimse_ae_title: None,
             dimse_port: None,
+            dimse_strict_ae: false,
             dimse_tls_enabled: false,
+            dimse_mtls_enabled: false,
             dimse_outbound_tls: None,
+            dimse_allowed_calling_aes: Vec::new(),
             dimse_move_destinations: BTreeMap::new(),
+            ingest_mode: crate::spool::IngestMode::Lance,
             audit_log_path: None,
             webhooks: Vec::new(),
             ups_auto_enqueue: false,
@@ -201,6 +209,7 @@ pub struct AppState {
     pub events: Arc<EventHub>,
     pub saved_sql: Arc<SavedSqlStore>,
     pub prefetched_study_uids: Arc<std::sync::RwLock<BTreeSet<String>>>,
+    pub spooler: Option<Arc<crate::spool::StudySpooler>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -731,6 +740,22 @@ pub fn build_router_with_metrics_jobs_audit_and_webhooks(
     audit: Arc<AuditSink>,
     webhooks: Arc<WebhookDispatcher>,
 ) -> Router {
+    build_router_with_gateway_services(
+        store, static_dir, config, metrics, jobs, audit, webhooks, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_router_with_gateway_services(
+    store: Arc<DicomLanceStore>,
+    static_dir: Option<PathBuf>,
+    config: ServerConfig,
+    metrics: Arc<AppMetrics>,
+    jobs: Arc<JobManager>,
+    audit: Arc<AuditSink>,
+    webhooks: Arc<WebhookDispatcher>,
+    spooler: Option<Arc<crate::spool::StudySpooler>>,
+) -> Router {
     let parsed_origins = parse_cors_origins(&config.cors_origins)
         .expect("CORS origins should be validated at server startup");
     let has_cors_allowlist = !parsed_origins.is_empty();
@@ -766,6 +791,7 @@ pub fn build_router_with_metrics_jobs_audit_and_webhooks(
         events,
         saved_sql,
         prefetched_study_uids: Arc::new(std::sync::RwLock::new(BTreeSet::new())),
+        spooler,
     };
 
     let protected_router = Router::new()
@@ -773,6 +799,7 @@ pub fn build_router_with_metrics_jobs_audit_and_webhooks(
         .route("/api/events", get(stream_server_events))
         .route("/api/openapi.json", get(get_openapi))
         .route("/api/stats", get(get_stats))
+        .route("/api/gateway/status", get(get_gateway_status))
         .route("/api/audit", get(get_audit))
         .route("/api/deid/preview", post(preview_deid))
         .route("/api/webhooks", get(list_webhooks).post(create_webhook))
@@ -1161,6 +1188,119 @@ async fn get_openapi() -> impl IntoResponse {
 
 async fn get_api_docs() -> impl IntoResponse {
     axum::response::Html(crate::openapi::render_openapi_docs_html())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GatewayPeerStatus {
+    pub ae_title: String,
+    pub protocol: String,
+    pub endpoint: String,
+    pub tls_enabled: bool,
+    pub supports_prefetch: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GatewayStatusResponse {
+    pub dimse_enabled: bool,
+    pub dimse_ae_title: Option<String>,
+    pub dimse_port: Option<u16>,
+    pub dimse_strict_ae: bool,
+    pub dimse_tls_enabled: bool,
+    pub dimse_mtls_enabled: bool,
+    pub dimse_outbound_tls_enabled: bool,
+    pub dimse_allowed_calling_aes: Vec<String>,
+    pub ingest_mode: crate::spool::IngestMode,
+    pub prefetch_enabled: bool,
+    pub prefetch_source_ae: Option<String>,
+    pub prefetch_move_destination_ae: Option<String>,
+    pub prefetch_max_priors: usize,
+    pub prefetch_lookback_days: u32,
+    pub prefetch_match_modality: bool,
+    pub prefetch_match_body_part: bool,
+    pub peers: Vec<GatewayPeerStatus>,
+    pub spool: crate::spool::SpoolStatusSnapshot,
+    pub telemetry: crate::metrics::GatewayMetricsSnapshot,
+}
+
+fn classify_gateway_peer(
+    ae_title: &str,
+    target: &str,
+    global_outbound_tls: bool,
+) -> GatewayPeerStatus {
+    let trimmed = target.trim();
+    if crate::stow_client::is_stow_destination_uri(trimmed) {
+        if let Ok(parsed_target) = crate::stow_client::parse_stow_destination_uri(trimmed) {
+            let mut sanitized = parsed_target.http_url.clone();
+            let mut tls_enabled = sanitized.to_ascii_lowercase().starts_with("https://");
+            if let Ok(mut url) = reqwest::Url::parse(&parsed_target.http_url) {
+                tls_enabled = url.scheme() == "https";
+                let _ = url.set_username("");
+                let _ = url.set_password(None);
+                sanitized = url.to_string();
+            }
+            return GatewayPeerStatus {
+                ae_title: ae_title.to_string(),
+                protocol: if tls_enabled {
+                    "stow_rs_tls".to_string()
+                } else {
+                    "stow_rs".to_string()
+                },
+                endpoint: sanitized,
+                tls_enabled,
+                supports_prefetch: false,
+            };
+        }
+    }
+
+    let tls_enabled =
+        trimmed.to_ascii_lowercase().starts_with("tls://") || global_outbound_tls;
+    GatewayPeerStatus {
+        ae_title: ae_title.to_string(),
+        protocol: if tls_enabled {
+            "dimse_tls".to_string()
+        } else {
+            "dimse".to_string()
+        },
+        endpoint: trimmed.to_string(),
+        tls_enabled,
+        supports_prefetch: true,
+    }
+}
+
+async fn get_gateway_status(State(state): State<AppState>) -> Json<GatewayStatusResponse> {
+    let cfg = &state.config;
+    let global_outbound_tls = cfg.dimse_outbound_tls.is_some();
+    let peers: Vec<GatewayPeerStatus> = cfg
+        .dimse_move_destinations
+        .iter()
+        .map(|(ae, target)| classify_gateway_peer(ae, target, global_outbound_tls))
+        .collect();
+    let spool = match &state.spooler {
+        Some(spooler) => spooler.status_snapshot().await,
+        None => crate::spool::SpoolStatusSnapshot::disabled(cfg.ingest_mode),
+    };
+    let telemetry = state.metrics.gateway_snapshot();
+    Json(GatewayStatusResponse {
+        dimse_enabled: cfg.dimse_port.is_some(),
+        dimse_ae_title: cfg.dimse_ae_title.clone(),
+        dimse_port: cfg.dimse_port,
+        dimse_strict_ae: cfg.dimse_strict_ae,
+        dimse_tls_enabled: cfg.dimse_tls_enabled,
+        dimse_mtls_enabled: cfg.dimse_mtls_enabled,
+        dimse_outbound_tls_enabled: global_outbound_tls,
+        dimse_allowed_calling_aes: cfg.dimse_allowed_calling_aes.clone(),
+        ingest_mode: cfg.ingest_mode,
+        prefetch_enabled: cfg.prefetch.enabled,
+        prefetch_source_ae: cfg.prefetch.source_ae.clone(),
+        prefetch_move_destination_ae: cfg.prefetch.move_destination_ae.clone(),
+        prefetch_max_priors: cfg.prefetch.policy.max_priors,
+        prefetch_lookback_days: cfg.prefetch.policy.lookback_days,
+        prefetch_match_modality: cfg.prefetch.policy.match_modality,
+        prefetch_match_body_part: cfg.prefetch.policy.match_body_part,
+        peers,
+        spool,
+        telemetry,
+    })
 }
 
 async fn get_stats(
@@ -6358,6 +6498,27 @@ pub async fn serve_with_config_metrics_audit_webhooks_and_shutdown(
     jobs: Arc<JobManager>,
     audit: Arc<AuditSink>,
     webhooks: Arc<WebhookDispatcher>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    serve_with_gateway_services(
+        addr, store, static_dir, seed_on_start, config, metrics, jobs, audit, webhooks, None,
+        shutdown,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_with_gateway_services(
+    addr: SocketAddr,
+    store: Arc<DicomLanceStore>,
+    static_dir: Option<PathBuf>,
+    seed_on_start: bool,
+    config: ServerConfig,
+    metrics: Arc<AppMetrics>,
+    jobs: Arc<JobManager>,
+    audit: Arc<AuditSink>,
+    webhooks: Arc<WebhookDispatcher>,
+    spooler: Option<Arc<crate::spool::StudySpooler>>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     parse_cors_origins(&config.cors_origins)?;
@@ -6403,7 +6564,7 @@ pub async fn serve_with_config_metrics_audit_webhooks_and_shutdown(
         }
     }
 
-    let router = build_router_with_metrics_jobs_audit_and_webhooks(
+    let router = build_router_with_gateway_services(
         store,
         static_dir,
         config,
@@ -6411,6 +6572,7 @@ pub async fn serve_with_config_metrics_audit_webhooks_and_shutdown(
         Arc::clone(&jobs),
         audit,
         webhooks,
+        spooler,
     );
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "dicom-lance server listening");

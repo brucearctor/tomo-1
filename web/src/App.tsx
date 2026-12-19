@@ -32,12 +32,14 @@ import {
   downloadStudyZip,
   fetchAuditLog,
   fetchDatasetVersions,
+  fetchGatewayStatus,
   fetchInferenceModels,
   fetchJobs,
   fetchSavedSqlQueries,
   fetchStats,
   fetchWebhooks,
   fetchWorkitems,
+  type GatewayStatusResponse,
   getAuthToken,
   importNiftiSegmentation,
   type InferenceModelDescriptor,
@@ -369,6 +371,33 @@ export function App() {
   const [scError, setScError] = useState<string | null>(null);
   const [scResult, setScResult] = useState<CreateSecondaryCaptureResponse | null>(null);
 
+  const gatewayDialogRef = useRef<HTMLDialogElement | null>(null);
+  const [gatewayStatus, setGatewayStatus] = useState<GatewayStatusResponse | null>(null);
+  const [gatewayLoading, setGatewayLoading] = useState(false);
+  const [gatewayError, setGatewayError] = useState<string | null>(null);
+
+  const loadGatewayStatus = useCallback(async () => {
+    setGatewayLoading(true);
+    setGatewayError(null);
+    try {
+      const next = await fetchGatewayStatus();
+      setGatewayStatus(next);
+    } catch (err) {
+      if (err instanceof ApiUnauthorizedError || err instanceof ApiForbiddenError) {
+        setGatewayError(err.message);
+      } else {
+        setGatewayError(err instanceof Error ? err.message : 'Failed to load gateway status.');
+      }
+    } finally {
+      setGatewayLoading(false);
+    }
+  }, []);
+
+  const openGatewayDialog = useCallback(() => {
+    gatewayDialogRef.current?.showModal();
+    void loadGatewayStatus();
+  }, [loadGatewayStatus]);
+
   const bulkTargetSeries = useMemo<BulkTagSeriesTarget[]>(() => {
     const targets: BulkTagSeriesTarget[] = [];
     for (const st of studies) {
@@ -485,6 +514,12 @@ export function App() {
               `Prefetch completed from ${String(ev.data.source_ae ?? 'PACS')}: moved ${ev.data.priors_moved} prior(s).`,
             );
           }
+          if (
+            (ev.event === 'study.assembled' || ev.event === 'prefetch.completed') &&
+            gatewayDialogRef.current?.open
+          ) {
+            void loadGatewayStatus();
+          }
           if (refreshTimer !== null) {
             window.clearTimeout(refreshTimer);
           }
@@ -518,6 +553,7 @@ export function App() {
     studyDateTo,
     cohortTag,
     refreshData,
+    loadGatewayStatus,
   ]);
 
   // Progressive fallback for browsers without native <dialog closedby="any">
@@ -541,6 +577,7 @@ export function App() {
       inferenceDialogRef.current,
       scDialogRef.current,
       analyticsDialogRef.current,
+      gatewayDialogRef.current,
     ].filter((d): d is HTMLDialogElement => d !== null);
     if (dialogs.length === 0) return;
 
@@ -2278,6 +2315,15 @@ export function App() {
             onClick={() => void openWorklistDialog()}
           >
             Worklist{stats?.ups_open_workitems ? ` (${stats.ups_open_workitems})` : ''}
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={authRequired}
+            title="Inspect live DIMSE SCP, WAL study spooler, and configured PACS/STOW-RS peers"
+            onClick={openGatewayDialog}
+          >
+            Gateway
           </button>
           <button
             type="button"
@@ -6203,6 +6249,345 @@ export function App() {
             </button>
           </div>
         </form>
+      </dialog>
+
+      <dialog
+        ref={gatewayDialogRef}
+        className="upload-dialog analytics-dialog"
+        aria-labelledby="gateway-dialog-title"
+        {...({ closedby: 'any' } as Record<string, string>)}
+      >
+        <div className="dialog-form">
+          <div className="similar-panel-header">
+            <h2 id="gateway-dialog-title">Gateway &amp; Spool Observability</h2>
+            <div className="header-inspector-actions">
+              <button
+                type="button"
+                className="btn"
+                disabled={gatewayLoading}
+                onClick={() => void loadGatewayStatus()}
+              >
+                {gatewayLoading ? 'Refreshing...' : 'Refresh'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => gatewayDialogRef.current?.close()}
+              >
+                Close
+              </button>
+            </div>
+          </div>
+          <p className="study-meta">
+            Zero-PHI live status across the DIMSE SCP listener, durable WAL study spooler, and configured DIMSE / STOW-RS peers.
+          </p>
+
+          {gatewayError && (
+            <div role="alert" className="tag-error-msg">
+              {gatewayError}
+            </div>
+          )}
+
+          {gatewayStatus && (() => {
+            const formatBytes = (bytes: number): string => {
+              if (bytes >= 1024 * 1024 * 1024) {
+                return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GiB`;
+              }
+              if (bytes >= 1024 * 1024) {
+                return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+              }
+              if (bytes >= 1024) {
+                return `${(bytes / 1024).toFixed(1)} KiB`;
+              }
+              return `${bytes} B`;
+            };
+            const protoLabel = (proto: string): string => {
+              switch (proto) {
+                case 'dimse_tls':
+                  return 'DIMSE TLS';
+                case 'stow_rs_tls':
+                  return 'STOW-RS TLS';
+                case 'stow_rs':
+                  return 'STOW-RS';
+                default:
+                  return 'DIMSE';
+              }
+            };
+            const listenerBadge = !gatewayStatus.dimse_enabled
+              ? 'Disabled'
+              : gatewayStatus.dimse_mtls_enabled
+                ? `DIMSE mTLS :${gatewayStatus.dimse_port}`
+                : gatewayStatus.dimse_tls_enabled
+                  ? `DIMSE TLS :${gatewayStatus.dimse_port}`
+                  : `DIMSE :${gatewayStatus.dimse_port}`;
+
+            return (
+              <>
+                <div className="analytics-kpis" role="region" aria-label="Gateway KPIs">
+                  <div className="analytics-kpi-card">
+                    <span className="analytics-kpi-label">DIMSE SCP</span>
+                    <strong className="analytics-kpi-value">{listenerBadge}</strong>
+                  </div>
+                  <div className="analytics-kpi-card">
+                    <span className="analytics-kpi-label">Ingest Mode</span>
+                    <strong className="analytics-kpi-value">{gatewayStatus.ingest_mode}</strong>
+                  </div>
+                  <div className="analytics-kpi-card">
+                    <span className="analytics-kpi-label">Spool Buffer</span>
+                    <strong className="analytics-kpi-value">
+                      {gatewayStatus.spool.enabled
+                        ? `${formatBytes(gatewayStatus.spool.inflight_bytes)} / ${formatBytes(gatewayStatus.spool.max_inflight_bytes)}`
+                        : 'Direct'}
+                    </strong>
+                    {gatewayStatus.spool.enabled && (
+                      <progress
+                        className="gateway-meter"
+                        max={100}
+                        value={Math.min(100, Math.max(0, gatewayStatus.spool.inflight_utilization_pct))}
+                        aria-label={`Spool buffer utilization ${gatewayStatus.spool.inflight_utilization_pct}%`}
+                      />
+                    )}
+                  </div>
+                  <div className="analytics-kpi-card">
+                    <span className="analytics-kpi-label">Inflight Studies</span>
+                    <strong className="analytics-kpi-value">
+                      {gatewayStatus.spool.inflight_studies_count}
+                    </strong>
+                  </div>
+                  <div className="analytics-kpi-card">
+                    <span className="analytics-kpi-label">Active Assocs</span>
+                    <strong className="analytics-kpi-value">
+                      {gatewayStatus.telemetry.dimse_associations_active}
+                    </strong>
+                  </div>
+                  <div className="analytics-kpi-card">
+                    <span className="analytics-kpi-label">Priors Moved</span>
+                    <strong className="analytics-kpi-value">
+                      {gatewayStatus.telemetry.prefetch_priors_moved_total}
+                    </strong>
+                  </div>
+                </div>
+
+                <section className="acq-inspector-section" aria-label="Listener and Prefetch Posture">
+                  <h3 className="acq-inspector-title">Listener, Security &amp; Prefetch Policy</h3>
+                  <dl className="acq-spec-grid">
+                    <div className="acq-spec-item">
+                      <dt>AE Title</dt>
+                      <dd>{gatewayStatus.dimse_ae_title ?? '—'}</dd>
+                    </div>
+                    <div className="acq-spec-item">
+                      <dt>Strict Called AE</dt>
+                      <dd>{gatewayStatus.dimse_strict_ae ? 'Enforced' : 'Permissive'}</dd>
+                    </div>
+                    <div className="acq-spec-item">
+                      <dt>Inbound TLS / mTLS</dt>
+                      <dd>
+                        {gatewayStatus.dimse_mtls_enabled
+                          ? 'mTLS required'
+                          : gatewayStatus.dimse_tls_enabled
+                            ? 'TLS enabled'
+                            : 'Plaintext'}
+                      </dd>
+                    </div>
+                    <div className="acq-spec-item">
+                      <dt>Outbound TLS</dt>
+                      <dd>{gatewayStatus.dimse_outbound_tls_enabled ? 'Enabled' : 'Per-peer URI'}</dd>
+                    </div>
+                    <div className="acq-spec-item">
+                      <dt>Allowed Calling AEs</dt>
+                      <dd>
+                        {gatewayStatus.dimse_allowed_calling_aes.length > 0
+                          ? gatewayStatus.dimse_allowed_calling_aes.join(', ')
+                          : 'Any'}
+                      </dd>
+                    </div>
+                    <div className="acq-spec-item">
+                      <dt>Auto-Prefetch</dt>
+                      <dd>
+                        {gatewayStatus.prefetch_enabled
+                          ? `${gatewayStatus.prefetch_source_ae ?? 'Auto'} (max ${gatewayStatus.prefetch_max_priors}${gatewayStatus.prefetch_lookback_days ? `, ${gatewayStatus.prefetch_lookback_days}d` : ''})`
+                          : 'Off'}
+                      </dd>
+                    </div>
+                    <div className="acq-spec-item">
+                      <dt>Associations (OK / Rejected)</dt>
+                      <dd>
+                        {gatewayStatus.telemetry.dimse_associations_accepted} /{' '}
+                        {gatewayStatus.telemetry.dimse_associations_rejected}
+                      </dd>
+                    </div>
+                    <div className="acq-spec-item">
+                      <dt>Routes / STOW-RS Pushes</dt>
+                      <dd>
+                        {gatewayStatus.telemetry.study_routes_total} /{' '}
+                        {gatewayStatus.telemetry.stow_pushes_total}
+                      </dd>
+                    </div>
+                    {gatewayStatus.spool.enabled && (
+                      <>
+                        <div className="acq-spec-item">
+                          <dt>Spool Debounce</dt>
+                          <dd>
+                            grace {gatewayStatus.spool.grace_ms}ms · idle{' '}
+                            {gatewayStatus.spool.idle_debounce_ms}ms · max{' '}
+                            {gatewayStatus.spool.max_study_wait_ms}ms
+                          </dd>
+                        </div>
+                        <div className="acq-spec-item">
+                          <dt>Assembled History</dt>
+                          <dd>
+                            {gatewayStatus.spool.assembled_history_entries} /{' '}
+                            {gatewayStatus.spool.max_history_entries}
+                          </dd>
+                        </div>
+                      </>
+                    )}
+                  </dl>
+                </section>
+
+                <div className="gateway-section">
+                  {gatewayStatus.peers.length === 0 ? (
+                    <p className="study-meta">
+                      No outbound DIMSE or STOW-RS peers configured (<code>--dimse-move-dest</code>).
+                    </p>
+                  ) : (
+                    <div
+                      tabIndex={0}
+                      role="region"
+                      aria-labelledby="gateway-peers-caption"
+                      className="sql-table-wrap responsive-table-wrap scroller"
+                    >
+                      <table className="sql-table responsive-gateway-table">
+                        <caption id="gateway-peers-caption">
+                          Configured Outbound &amp; Prefetch Peers
+                        </caption>
+                        <thead>
+                          <tr>
+                            <th scope="col">AE / Alias</th>
+                            <th scope="col">Protocol</th>
+                            <th scope="col">Endpoint</th>
+                            <th scope="col">Prefetch</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {gatewayStatus.peers.map((peer) => (
+                            <tr key={peer.ae_title}>
+                              <th scope="row">{peer.ae_title}</th>
+                              <td>
+                                <span
+                                  className={
+                                    peer.tls_enabled
+                                      ? 'gateway-proto-badge gateway-proto-tls'
+                                      : 'gateway-proto-badge'
+                                  }
+                                >
+                                  {protoLabel(peer.protocol)}
+                                </span>
+                              </td>
+                              <td>
+                                <code>{peer.endpoint}</code>
+                              </td>
+                              <td>{peer.supports_prefetch ? 'Yes' : 'Route only'}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+
+                {gatewayStatus.spool.inflight_studies.length > 0 && (
+                  <div
+                    tabIndex={0}
+                    role="region"
+                    aria-labelledby="gateway-inflight-caption"
+                    className="sql-table-wrap responsive-table-wrap scroller"
+                  >
+                    <table className="sql-table responsive-gateway-inflight-table">
+                      <caption id="gateway-inflight-caption">
+                        Active Inflight Spool Studies (Zero-PHI)
+                      </caption>
+                      <thead>
+                        <tr>
+                          <th scope="col">Study Hash</th>
+                          <th scope="col">SOPs</th>
+                          <th scope="col">Assocs</th>
+                          <th scope="col">Age / Idle</th>
+                          <th scope="col">Calling AEs</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {gatewayStatus.spool.inflight_studies.map((s) => (
+                          <tr key={s.study_uid_sha256}>
+                            <th scope="row">
+                              <code>{s.study_uid_sha256.slice(0, 16)}</code>
+                            </th>
+                            <td>{s.sop_count}</td>
+                            <td>{s.released ? 'released' : s.active_associations}</td>
+                            <td>
+                              {s.age_ms}ms / {s.idle_ms}ms
+                            </td>
+                            <td>{s.calling_aes.join(', ') || '—'}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                <div className="gateway-section">
+                  {gatewayStatus.spool.recent_assemblies.length === 0 ? (
+                    <p className="study-meta">
+                      No recent spool assemblies recorded in this server session.
+                    </p>
+                  ) : (
+                    <div
+                      tabIndex={0}
+                      role="region"
+                      aria-labelledby="gateway-recent-caption"
+                      className="sql-table-wrap responsive-table-wrap scroller"
+                    >
+                      <table className="sql-table responsive-gateway-recent-table">
+                        <caption id="gateway-recent-caption">
+                          Recent Assembled Studies (Zero-PHI)
+                        </caption>
+                        <thead>
+                          <tr>
+                            <th scope="col">Study Hash</th>
+                            <th scope="col">Mode</th>
+                            <th scope="col">SOPs</th>
+                            <th scope="col">Series</th>
+                            <th scope="col">Modalities</th>
+                            <th scope="col">Calling AEs</th>
+                            <th scope="col">Receives</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {gatewayStatus.spool.recent_assemblies.map((item) => (
+                            <tr key={`${item.study_uid_sha256}-${item.assembled_at_micros}`}>
+                              <th scope="row">
+                                <code>{item.study_uid_sha256.slice(0, 16)}</code>
+                              </th>
+                              <td>{item.ingest_mode}</td>
+                              <td>{item.sop_count}</td>
+                              <td>{item.series_count}</td>
+                              <td>{item.modalities.join(', ') || '—'}</td>
+                              <td>{item.calling_aes.join(', ') || '—'}</td>
+                              <td>
+                                {item.receive_count}
+                                {item.is_duplicate_resend ? ' (resend)' : ''}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              </>
+            );
+          })()}
+        </div>
       </dialog>
     </div>
   );

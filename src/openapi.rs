@@ -78,6 +78,11 @@ pub fn build_openapi_spec() -> Value {
     );
     add_path(
         &mut paths,
+        "/api/gateway/status",
+        json!({ "get": op("Inspect live DIMSE/TLS listener posture, WAL study spooler backpressure, recent zero-PHI assemblies, and configured DIMSE/STOW-RS peers", "read", &["Gateway"], None) }),
+    );
+    add_path(
+        &mut paths,
         "/api/audit",
         json!({
             "get": op(

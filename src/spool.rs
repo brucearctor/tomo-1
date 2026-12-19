@@ -310,11 +310,85 @@ struct ResendHistory {
     receive_count: u64,
 }
 
+const MAX_RECENT_ASSEMBLIES: usize = 50;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpoolInflightStudySnapshot {
+    pub study_uid_sha256: String,
+    pub sop_count: usize,
+    pub active_associations: usize,
+    pub age_ms: u64,
+    pub idle_ms: u64,
+    pub released: bool,
+    #[serde(default)]
+    pub calling_aes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpoolRecentAssembly {
+    pub study_uid_sha256: String,
+    pub ingest_mode: IngestMode,
+    pub sop_count: usize,
+    pub series_count: usize,
+    #[serde(default)]
+    pub modalities: Vec<String>,
+    #[serde(default)]
+    pub calling_aes: Vec<String>,
+    pub receive_count: u64,
+    pub is_duplicate_resend: bool,
+    pub lance_series_ingested: usize,
+    pub lance_frames_ingested: usize,
+    pub assembled_at_micros: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpoolStatusSnapshot {
+    pub enabled: bool,
+    pub ingest_mode: IngestMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spool_dir: Option<String>,
+    pub grace_ms: u64,
+    pub idle_debounce_ms: u64,
+    pub max_study_wait_ms: u64,
+    pub inflight_bytes: u64,
+    pub max_inflight_bytes: usize,
+    pub inflight_utilization_pct: f64,
+    pub inflight_studies_count: usize,
+    #[serde(default)]
+    pub inflight_studies: Vec<SpoolInflightStudySnapshot>,
+    pub assembled_history_entries: usize,
+    pub max_history_entries: usize,
+    #[serde(default)]
+    pub recent_assemblies: Vec<SpoolRecentAssembly>,
+}
+
+impl SpoolStatusSnapshot {
+    pub fn disabled(ingest_mode: IngestMode) -> Self {
+        Self {
+            enabled: false,
+            ingest_mode,
+            spool_dir: None,
+            grace_ms: 0,
+            idle_debounce_ms: 0,
+            max_study_wait_ms: 0,
+            inflight_bytes: 0,
+            max_inflight_bytes: 0,
+            inflight_utilization_pct: 0.0,
+            inflight_studies_count: 0,
+            inflight_studies: Vec::new(),
+            assembled_history_entries: 0,
+            max_history_entries: 0,
+            recent_assemblies: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct SpoolState {
     pending: BTreeMap<String, PendingStudy>,
     assembled_history: BTreeMap<String, ResendHistory>,
     history_order: VecDeque<String>,
+    recent_assemblies: VecDeque<SpoolRecentAssembly>,
 }
 
 impl SpoolState {
@@ -1327,6 +1401,24 @@ impl StudySpooler {
             assembled_at_micros,
         };
 
+        {
+            let mut st = self.state.lock().await;
+            st.recent_assemblies.push_front(SpoolRecentAssembly {
+                study_uid_sha256: summary.study_uid_sha256.clone(),
+                ingest_mode: summary.ingest_mode,
+                sop_count: summary.sop_count,
+                series_count: summary.series_count,
+                modalities: summary.modalities.clone(),
+                calling_aes: summary.calling_aes.clone(),
+                receive_count: summary.receive_count,
+                is_duplicate_resend: summary.is_duplicate_resend,
+                lance_series_ingested: summary.lance_series_ingested,
+                lance_frames_ingested: summary.lance_frames_ingested,
+                assembled_at_micros: summary.assembled_at_micros,
+            });
+            st.recent_assemblies.truncate(MAX_RECENT_ASSEMBLIES);
+        }
+
         if let Some(webhooks) = &self.webhooks {
             // Zero-PHI payload: never include raw DICOM UIDs, PatientID, dates, or free-text descriptions.
             webhooks.dispatch_event(
@@ -1351,6 +1443,63 @@ impl StudySpooler {
         }
 
         Ok(summary)
+    }
+
+    /// Returns a zero-PHI live snapshot of spool buffer usage, inflight studies, and recent assemblies.
+    pub async fn status_snapshot(&self) -> SpoolStatusSnapshot {
+        let now = Instant::now();
+        let inflight_bytes = self.inflight_bytes.load(Ordering::Acquire);
+        let max_inflight_bytes = self.config.max_inflight_bytes;
+        let inflight_utilization_pct = if max_inflight_bytes > 0 {
+            ((inflight_bytes as f64 / max_inflight_bytes as f64) * 1000.0).round() / 10.0
+        } else {
+            0.0
+        };
+
+        let st = self.state.lock().await;
+        let mut inflight_studies: Vec<SpoolInflightStudySnapshot> = st
+            .pending
+            .values()
+            .map(|study| {
+                let mut calling_set = BTreeSet::new();
+                for sop in study.sops.values() {
+                    if let Some(ref ae) = sop.calling_ae {
+                        calling_set.insert(ae.clone());
+                    }
+                }
+                SpoolInflightStudySnapshot {
+                    study_uid_sha256: study.study_uid_sha256.clone(),
+                    sop_count: study.sops.len(),
+                    active_associations: study.active_associations.len(),
+                    age_ms: now.saturating_duration_since(study.first_seen_at).as_millis() as u64,
+                    idle_ms: now.saturating_duration_since(study.last_sop_at).as_millis() as u64,
+                    released: study.released_at.is_some(),
+                    calling_aes: calling_set.into_iter().collect(),
+                }
+            })
+            .collect();
+        inflight_studies.sort_by(|a, b| {
+            b.age_ms
+                .cmp(&a.age_ms)
+                .then_with(|| a.study_uid_sha256.cmp(&b.study_uid_sha256))
+        });
+
+        SpoolStatusSnapshot {
+            enabled: true,
+            ingest_mode: self.config.ingest_mode,
+            spool_dir: Some(self.config.spool_dir.display().to_string()),
+            grace_ms: self.config.grace_ms,
+            idle_debounce_ms: self.config.idle_debounce_ms,
+            max_study_wait_ms: self.config.max_study_wait_ms,
+            inflight_bytes,
+            max_inflight_bytes,
+            inflight_utilization_pct,
+            inflight_studies_count: inflight_studies.len(),
+            inflight_studies,
+            assembled_history_entries: st.assembled_history.len(),
+            max_history_entries: self.config.max_history_entries,
+            recent_assemblies: st.recent_assemblies.iter().cloned().collect(),
+        }
     }
 }
 

@@ -28,6 +28,7 @@ import {
   downloadSeriesZip,
   downloadStudyZip,
   fetchAuditLog,
+  fetchGatewayStatus,
   fetchDatasetVersions,
   fetchFhirTasks,
   fetchInferenceModels,
@@ -2096,6 +2097,86 @@ describe('DICOM Lance API helpers', () => {
     await expect(createSecondaryCapture('1.2.3', '1.2.3.4')).rejects.toBeInstanceOf(
       ApiForbiddenError,
     );
+  });
+
+  it('fetches live gateway status and maps 401/403 auth errors', async () => {
+    const calls: string[] = [];
+    configureApiClient({
+      fetchImpl: async (input) => {
+        calls.push(String(input));
+        return new Response(
+          JSON.stringify({
+            dimse_enabled: true,
+            dimse_ae_title: 'TOMO_GW',
+            dimse_port: 11112,
+            dimse_strict_ae: true,
+            dimse_tls_enabled: true,
+            dimse_mtls_enabled: true,
+            dimse_outbound_tls_enabled: false,
+            dimse_allowed_calling_aes: ['CT_01'],
+            ingest_mode: 'both',
+            prefetch_enabled: true,
+            prefetch_source_ae: 'PACS_TLS',
+            prefetch_move_destination_ae: null,
+            prefetch_max_priors: 3,
+            prefetch_lookback_days: 365,
+            prefetch_match_modality: true,
+            prefetch_match_body_part: true,
+            peers: [
+              {
+                ae_title: 'PACS_TLS',
+                protocol: 'dimse_tls',
+                endpoint: 'tls://10.0.0.10:2762',
+                tls_enabled: true,
+                supports_prefetch: true,
+              },
+            ],
+            spool: {
+              enabled: true,
+              ingest_mode: 'both',
+              spool_dir: '/data/spool',
+              grace_ms: 500,
+              idle_debounce_ms: 5000,
+              max_study_wait_ms: 60000,
+              inflight_bytes: 0,
+              max_inflight_bytes: 536870912,
+              inflight_utilization_pct: 0,
+              inflight_studies_count: 0,
+              inflight_studies: [],
+              assembled_history_entries: 1,
+              max_history_entries: 10000,
+              recent_assemblies: [],
+            },
+            telemetry: {
+              dimse_associations_active: 0,
+              dimse_associations_accepted: 2,
+              dimse_associations_rejected: 0,
+              study_routes_total: 1,
+              stow_pushes_total: 0,
+              prefetch_runs_total: 1,
+              prefetch_priors_moved_total: 2,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      },
+    });
+
+    const status = await fetchGatewayStatus();
+    expect(calls[0]).toBe('/api/gateway/status');
+    expect(status.dimse_mtls_enabled).toBe(true);
+    expect(status.peers[0].protocol).toBe('dimse_tls');
+    expect(status.telemetry.prefetch_priors_moved_total).toBe(2);
+
+    configureApiClient({
+      fetchImpl: async () => new Response('unauthorized', { status: 401 }),
+    });
+    await expect(fetchGatewayStatus()).rejects.toBeInstanceOf(ApiUnauthorizedError);
+
+    configureApiClient({
+      fetchImpl: async () => new Response('forbidden', { status: 403 }),
+    });
+    await expect(fetchGatewayStatus()).rejects.toBeInstanceOf(ApiForbiddenError);
   });
 
   afterEach(() => {

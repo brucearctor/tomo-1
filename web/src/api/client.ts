@@ -2229,3 +2229,95 @@ export async function deleteSavedSqlQuery(id: string): Promise<void> {
     throw new Error(`Failed deleting saved SQL query (${res.status}): ${body}`);
   }
 }
+
+export interface GatewayPeerStatus {
+  ae_title: string;
+  protocol: 'dimse' | 'dimse_tls' | 'stow_rs' | 'stow_rs_tls' | string;
+  endpoint: string;
+  tls_enabled: boolean;
+  supports_prefetch: boolean;
+}
+
+export interface SpoolInflightStudySnapshot {
+  study_uid_sha256: string;
+  sop_count: number;
+  active_associations: number;
+  age_ms: number;
+  idle_ms: number;
+  released: boolean;
+  calling_aes: string[];
+}
+
+export interface SpoolRecentAssembly {
+  study_uid_sha256: string;
+  ingest_mode: string;
+  sop_count: number;
+  series_count: number;
+  modalities: string[];
+  calling_aes: string[];
+  receive_count: number;
+  is_duplicate_resend: boolean;
+  lance_series_ingested: number;
+  lance_frames_ingested: number;
+  assembled_at_micros: number;
+}
+
+export interface SpoolStatusSnapshot {
+  enabled: boolean;
+  ingest_mode: string;
+  spool_dir?: string | null;
+  grace_ms: number;
+  idle_debounce_ms: number;
+  max_study_wait_ms: number;
+  inflight_bytes: number;
+  max_inflight_bytes: number;
+  inflight_utilization_pct: number;
+  inflight_studies_count: number;
+  inflight_studies: SpoolInflightStudySnapshot[];
+  assembled_history_entries: number;
+  max_history_entries: number;
+  recent_assemblies: SpoolRecentAssembly[];
+}
+
+export interface GatewayMetricsSummary {
+  dimse_associations_active: number;
+  dimse_associations_accepted: number;
+  dimse_associations_rejected: number;
+  study_routes_total: number;
+  stow_pushes_total: number;
+  prefetch_runs_total: number;
+  prefetch_priors_moved_total: number;
+}
+
+export interface GatewayStatusResponse {
+  dimse_enabled: boolean;
+  dimse_ae_title: string | null;
+  dimse_port: number | null;
+  dimse_strict_ae: boolean;
+  dimse_tls_enabled: boolean;
+  dimse_mtls_enabled: boolean;
+  dimse_outbound_tls_enabled: boolean;
+  dimse_allowed_calling_aes: string[];
+  ingest_mode: string;
+  prefetch_enabled: boolean;
+  prefetch_source_ae: string | null;
+  prefetch_move_destination_ae: string | null;
+  prefetch_max_priors: number;
+  prefetch_lookback_days: number;
+  prefetch_match_modality: boolean;
+  prefetch_match_body_part: boolean;
+  peers: GatewayPeerStatus[];
+  spool: SpoolStatusSnapshot;
+  telemetry: GatewayMetricsSummary;
+}
+
+export async function fetchGatewayStatus(): Promise<GatewayStatusResponse> {
+  const res = await apiFetch('/api/gateway/status', {
+    headers: { Accept: 'application/json' },
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`Failed loading gateway status (${res.status}): ${body}`);
+  }
+  return (await res.json()) as GatewayStatusResponse;
+}
