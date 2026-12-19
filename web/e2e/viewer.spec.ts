@@ -3055,6 +3055,7 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
     page,
   }) => {
     let gatewayFetches = 0;
+    let spoolFlushed = false;
     await page.route('**/api/events*', (route) =>
       route.fulfill({
         status: 200,
@@ -3065,6 +3066,50 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
         body: 'event: connected\ndata: {"ok":true}\n\n',
       }),
     );
+
+    await page.route('**/api/gateway/peers/PACS_ARCHIVE/test', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          ae_title: 'PACS_ARCHIVE',
+          protocol: 'dimse_tls',
+          endpoint: 'tls://10.0.0.10:2762',
+          tls_enabled: true,
+          ok: true,
+          latency_ms: 14,
+          dimse_status: 0,
+          detail: 'C-ECHO success (0x0000)',
+        }),
+      }),
+    );
+
+    await page.route('**/api/gateway/spool/flush', (route) => {
+      spoolFlushed = true;
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          flushed_studies: 1,
+          total_sops: 24,
+          assembled: [
+            {
+              study_uid_sha256: 'abcdef0123456789deadbeef00001111',
+              ingest_mode: 'both',
+              sop_count: 24,
+              series_count: 1,
+              modalities: ['CT'],
+              calling_aes: ['CT_SCANNER_01'],
+              receive_count: 1,
+              is_duplicate_resend: false,
+              lance_series_ingested: 1,
+              lance_frames_ingested: 24,
+              assembled_at_micros: 1730000001000000,
+            },
+          ],
+        }),
+      });
+    });
 
     await page.route('**/api/gateway/status', (route) => {
       gatewayFetches += 1;
@@ -3111,22 +3156,24 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
             grace_ms: 500,
             idle_debounce_ms: 5000,
             max_study_wait_ms: 60000,
-            inflight_bytes: 13107200,
+            inflight_bytes: spoolFlushed ? 0 : 13107200,
             max_inflight_bytes: 536870912,
-            inflight_utilization_pct: 2.4,
-            inflight_studies_count: 1,
-            inflight_studies: [
-              {
-                study_uid_sha256: 'abcdef0123456789deadbeef00001111',
-                sop_count: 24,
-                active_associations: 1,
-                age_ms: 1200,
-                idle_ms: 80,
-                released: false,
-                calling_aes: ['CT_SCANNER_01'],
-              },
-            ],
-            assembled_history_entries: 4,
+            inflight_utilization_pct: spoolFlushed ? 0 : 2.4,
+            inflight_studies_count: spoolFlushed ? 0 : 1,
+            inflight_studies: spoolFlushed
+              ? []
+              : [
+                  {
+                    study_uid_sha256: 'abcdef0123456789deadbeef00001111',
+                    sop_count: 24,
+                    active_associations: 1,
+                    age_ms: 1200,
+                    idle_ms: 80,
+                    released: false,
+                    calling_aes: ['CT_SCANNER_01'],
+                  },
+                ],
+            assembled_history_entries: spoolFlushed ? 5 : 4,
             max_history_entries: 10000,
             recent_assemblies: [
               {
@@ -3176,11 +3223,26 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
     await gwDialog.getByRole('button', { name: 'Refresh' }).click();
     await expect.poll(() => gatewayFetches).toBeGreaterThanOrEqual(2);
 
-    const gwA11y = await new AxeBuilder({ page })
+    // Live peer C-ECHO probe action + WCAG 2.2 AA check with badge visible
+    await gwDialog.getByRole('button', { name: 'Test peer PACS_ARCHIVE' }).click();
+    await expect(gwDialog.getByText('Pass · 14ms')).toBeVisible();
+
+    const gwA11yProbe = await new AxeBuilder({ page })
       .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
       .options({ rules: { 'target-size': { enabled: true } } })
       .analyze();
-    expect(gwA11y.violations).toEqual([]);
+    expect(gwA11yProbe.violations).toEqual([]);
+
+    // Admin Flush All action + WCAG 2.2 AA check after inflight table clears
+    await gwDialog.getByRole('button', { name: 'Flush All' }).click();
+    await expect(gwDialog.getByText('Flushed 1 study (24 SOPs).')).toBeVisible();
+    await expect(gwDialog.getByText('abcdef0123456789')).toBeHidden();
+
+    const gwA11yFlushed = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+      .options({ rules: { 'target-size': { enabled: true } } })
+      .analyze();
+    expect(gwA11yFlushed.violations).toEqual([]);
 
     await gwDialog.getByRole('button', { name: 'Close' }).click();
     await expect(gwDialog).toBeHidden();

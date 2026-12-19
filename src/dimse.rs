@@ -4059,6 +4059,36 @@ pub async fn send_c_store_part10_batch_to_resolved_target(
     send_c_store_part10_batch_tls(addr, calling_ae, called_ae, part10_files, &client_cfg).await
 }
 
+/// Sends a DICOM `C-ECHO-RQ` to a resolved `MoveDestinationTarget` (plain TCP or TLS/mTLS).
+pub async fn send_c_echo_to_resolved_target(
+    addr: SocketAddr,
+    target: &MoveDestinationTarget,
+    calling_ae: &str,
+    called_ae: &str,
+    outbound_tls: Option<&DimseOutboundTlsConfig>,
+) -> Result<u16, DimseError> {
+    if !target.use_tls {
+        return send_c_echo(addr, calling_ae, called_ae).await;
+    }
+    let tls_cfg = outbound_tls.ok_or_else(|| {
+        DimseError::Tls(format!(
+            "destination AE {called_ae} uses tls:// but outbound DIMSE TLS CA is not configured (set DIMSE_TLS_OUTBOUND_CA / --dimse-tls-outbound-ca)"
+        ))
+    })?;
+    let server_name = target.tls_server_name.clone().ok_or_else(|| {
+        DimseError::Tls(format!(
+            "missing TLS server name for DIMSE destination {called_ae}"
+        ))
+    })?;
+    let client_cfg = DimseTlsClientConfig {
+        server_name,
+        ca_cert_path: tls_cfg.ca_cert_path.clone(),
+        client_cert_path: tls_cfg.client_cert_path.clone(),
+        client_key_path: tls_cfg.client_key_path.clone(),
+    };
+    send_c_echo_tls(addr, calling_ae, called_ae, &client_cfg).await
+}
+
 /// Resolves and forwards a batch of Part-10 objects to a destination spec (`host:port` or `tls://host:port[?sni=host]`).
 pub async fn send_c_store_part10_batch_to_destination(
     dest_spec: &str,

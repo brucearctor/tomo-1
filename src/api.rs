@@ -800,6 +800,8 @@ pub fn build_router_with_gateway_services(
         .route("/api/openapi.json", get(get_openapi))
         .route("/api/stats", get(get_stats))
         .route("/api/gateway/status", get(get_gateway_status))
+        .route("/api/gateway/peers/{ae}/test", post(test_gateway_peer))
+        .route("/api/gateway/spool/flush", post(flush_gateway_spool))
         .route("/api/audit", get(get_audit))
         .route("/api/deid/preview", post(preview_deid))
         .route("/api/webhooks", get(list_webhooks).post(create_webhook))
@@ -1301,6 +1303,266 @@ async fn get_gateway_status(State(state): State<AppState>) -> Json<GatewayStatus
         spool,
         telemetry,
     })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GatewayPeerTestResponse {
+    pub ae_title: String,
+    pub protocol: String,
+    pub endpoint: String,
+    pub tls_enabled: bool,
+    pub ok: bool,
+    pub latency_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimse_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    pub detail: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GatewaySpoolFlushRequest {
+    #[serde(default)]
+    study_uid_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GatewaySpoolFlushResponse {
+    pub flushed_studies: usize,
+    pub total_sops: usize,
+    pub assembled: Vec<crate::spool::SpoolRecentAssembly>,
+}
+
+async fn test_gateway_peer(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    AxumPath(ae): AxumPath<String>,
+) -> Result<Json<GatewayPeerTestResponse>, ApiError> {
+    const PEER_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    let ae_clean = ae.trim().to_string();
+    let Some(target_spec) = state.config.dimse_move_destinations.get(&ae_clean).cloned() else {
+        return Err(ApiError::NotFound(format!(
+            "unknown gateway peer AE: {ae_clean}"
+        )));
+    };
+
+    let peer = classify_gateway_peer(
+        &ae_clean,
+        &target_spec,
+        state.config.dimse_outbound_tls.is_some(),
+    );
+    let started = std::time::Instant::now();
+    let (ok, dimse_status, http_status, detail) =
+        if is_stow_destination_uri(&target_spec) {
+            match parse_stow_destination_uri(&target_spec) {
+                Ok(parsed) => match reqwest::Client::builder()
+                    .timeout(PEER_PROBE_TIMEOUT)
+                    .build()
+                {
+                    Ok(client) => match client
+                        .request(reqwest::Method::OPTIONS, &parsed.http_url)
+                        .send()
+                        .await
+                    {
+                        Ok(resp) => {
+                            let code = resp.status().as_u16();
+                            (
+                                code < 500,
+                                None,
+                                Some(code),
+                                format!("HTTP {code} from {}", peer.endpoint),
+                            )
+                        }
+                        Err(err) => {
+                            let sanitized_err = err.without_url();
+                            (
+                                false,
+                                None,
+                                None,
+                                format!("STOW-RS probe to {} failed: {sanitized_err}", peer.endpoint),
+                            )
+                        }
+                    },
+                    Err(err) => (
+                        false,
+                        None,
+                        None,
+                        format!("failed building HTTP probe client: {err}"),
+                    ),
+                },
+                Err(err) => (false, None, None, format!("invalid STOW-RS URI: {err}")),
+            }
+        } else {
+            match crate::dimse::parse_move_destination_uri(&target_spec) {
+                Ok(parsed) => match tokio::time::timeout(
+                    PEER_PROBE_TIMEOUT,
+                    tokio::net::lookup_host(parsed.address.as_str()),
+                )
+                .await
+                {
+                    Ok(Ok(mut addrs)) => {
+                        if let Some(addr) = addrs.next() {
+                            let local_ae = state
+                                .config
+                                .dimse_ae_title
+                                .as_deref()
+                                .unwrap_or("DICOMLANCE");
+                            match tokio::time::timeout(
+                                PEER_PROBE_TIMEOUT,
+                                crate::dimse::send_c_echo_to_resolved_target(
+                                    addr,
+                                    &parsed,
+                                    local_ae,
+                                    &ae_clean,
+                                    state.config.dimse_outbound_tls.as_ref(),
+                                ),
+                            )
+                            .await
+                            {
+                                Ok(Ok(status)) => {
+                                    let is_ok = status == crate::dimse::DIMSE_STATUS_SUCCESS;
+                                    let msg = if is_ok {
+                                        format!("C-ECHO success (0x{status:04X})")
+                                    } else {
+                                        format!("C-ECHO returned status 0x{status:04X}")
+                                    };
+                                    (is_ok, Some(status), None, msg)
+                                }
+                                Ok(Err(err)) => {
+                                    (false, None, None, format!("C-ECHO failed: {err}"))
+                                }
+                                Err(_) => (
+                                    false,
+                                    None,
+                                    None,
+                                    "C-ECHO timed out after 5s".to_string(),
+                                ),
+                            }
+                        } else {
+                            (
+                                false,
+                                None,
+                                None,
+                                format!("no socket addresses resolved for {}", parsed.address),
+                            )
+                        }
+                    }
+                    Ok(Err(err)) => (false, None, None, format!("DNS lookup failed: {err}")),
+                    Err(_) => (
+                        false,
+                        None,
+                        None,
+                        "DNS lookup timed out after 5s".to_string(),
+                    ),
+                },
+                Err(err) => (false, None, None, format!("invalid DIMSE destination: {err}")),
+            }
+        };
+
+    let latency_ms = started.elapsed().as_millis() as u64;
+    let outcome = if ok { "success" } else { "failure" };
+    state
+        .metrics
+        .record_gateway_peer_test(&peer.protocol, outcome);
+    state.audit.record(
+        "gateway_peer_tested",
+        outcome,
+        auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "ae_title": peer.ae_title,
+            "protocol": peer.protocol,
+            "endpoint": peer.endpoint,
+            "tls_enabled": peer.tls_enabled,
+            "ok": ok,
+            "latency_ms": latency_ms,
+            "dimse_status": dimse_status,
+            "http_status": http_status,
+        }),
+    );
+
+    Ok(Json(GatewayPeerTestResponse {
+        ae_title: peer.ae_title,
+        protocol: peer.protocol,
+        endpoint: peer.endpoint,
+        tls_enabled: peer.tls_enabled,
+        ok,
+        latency_ms,
+        dimse_status,
+        http_status,
+        detail,
+    }))
+}
+
+async fn flush_gateway_spool(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    payload: Option<Json<GatewaySpoolFlushRequest>>,
+) -> Result<Json<GatewaySpoolFlushResponse>, ApiError> {
+    let Some(spooler) = &state.spooler else {
+        return Err(ApiError::BadRequest(
+            "study spooler is not enabled (start with --spool-dir)".to_string(),
+        ));
+    };
+
+    let target_hash = payload
+        .and_then(|Json(req)| req.study_uid_hash)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let flushed = if let Some(ref hash) = target_hash {
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ApiError::BadRequest(
+                "study_uid_hash must be a 64-character hex SHA-256 digest".to_string(),
+            ));
+        }
+        match spooler
+            .flush_by_study_hash(hash)
+            .await
+            .map_err(|e| ApiError::BadGateway(format!("spool flush failed: {e}")))?
+        {
+            Some(summary) => vec![summary],
+            None => {
+                return Err(ApiError::NotFound(format!(
+                    "inflight study hash not found: {hash}"
+                )));
+            }
+        }
+    } else {
+        spooler
+            .flush_all()
+            .await
+            .map_err(|e| ApiError::BadGateway(format!("spool flush failed: {e}")))?
+    };
+
+    let assembled: Vec<crate::spool::SpoolRecentAssembly> = flushed
+        .iter()
+        .map(crate::spool::SpoolRecentAssembly::from)
+        .collect();
+    let flushed_studies = assembled.len();
+    let total_sops = assembled.iter().map(|a| a.sop_count).sum();
+    let study_uid_hashes: Vec<&str> = assembled
+        .iter()
+        .map(|a| a.study_uid_sha256.as_str())
+        .collect();
+
+    state.metrics.record_spool_manual_flush();
+    state.audit.record(
+        "spool_flushed",
+        "ok",
+        auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "flushed_studies": flushed_studies,
+            "total_sops": total_sops,
+            "study_uid_hashes": study_uid_hashes,
+        }),
+    );
+
+    Ok(Json(GatewaySpoolFlushResponse {
+        flushed_studies,
+        total_sops,
+        assembled,
+    }))
 }
 
 async fn get_stats(

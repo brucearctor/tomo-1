@@ -12145,3 +12145,331 @@ async fn test_gateway_status_api_spool_peers_and_redaction() {
 
     spooler.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn test_gateway_control_plane_peer_echo_stow_probe_and_spool_flush() {
+    let tmp = TempDir::new().unwrap();
+    let lance_dir = tmp.path().join("lance");
+    let scp_lance_dir = tmp.path().join("scp-lance");
+    let spool_dir = tmp.path().join("spool");
+    let phantom_dir = tmp.path().join("phantoms");
+
+    // 1. Local DIMSE SCP listener for live C-ECHO probe
+    let scp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let scp_addr = scp_listener.local_addr().unwrap();
+    let (scp_tx, scp_rx) = tokio::sync::watch::channel(false);
+    let scp_store = Arc::new(DicomLanceStore::new(&scp_lance_dir));
+    let scp_cfg = DimseConfig {
+        ae_title: "LOCAL_SCP".to_string(),
+        strict_ae_title: true,
+        ..DimseConfig::default()
+    };
+    let scp_handle = tokio::spawn(dicom_lance::dimse::serve_dimse_scp_with_shutdown(
+        scp_listener,
+        scp_store,
+        scp_cfg,
+        Arc::new(AppMetrics::new()),
+        scp_rx,
+    ));
+
+    // 2. Local STOW-RS mock server replying 204 No Content to OPTIONS
+    let stow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stow_addr = stow_listener.local_addr().unwrap();
+    let stow_app = axum::Router::new().route(
+        "/dicomweb/studies",
+        axum::routing::options(|| async { StatusCode::NO_CONTENT }),
+    );
+    let (stow_tx, stow_rx) = tokio::sync::oneshot::channel::<()>();
+    let stow_handle = tokio::spawn(async move {
+        let _ = axum::serve(stow_listener, stow_app)
+            .with_graceful_shutdown(async {
+                let _ = stow_rx.await;
+            })
+            .await;
+    });
+
+    // 3. Unreachable local port (bind then drop immediately)
+    let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+
+    // 4. Primary store + spooler + RBAC tokens
+    let store = Arc::new(DicomLanceStore::new(&lance_dir));
+    let metrics = Arc::new(AppMetrics::new());
+    let jobs = Arc::new(dicom_lance::jobs::JobManager::new());
+    let audit = Arc::new(dicom_lance::audit::AuditSink::noop());
+    let webhooks = Arc::new(dicom_lance::webhooks::WebhookDispatcher::new(
+        Vec::new(),
+        Arc::clone(&metrics),
+    ));
+    let spooler = dicom_lance::spool::StudySpooler::open(
+        dicom_lance::spool::SpoolConfig {
+            spool_dir,
+            ingest_mode: dicom_lance::spool::IngestMode::Both,
+            grace_ms: 60_000,
+            idle_debounce_ms: 60_000,
+            max_study_wait_ms: 120_000,
+            scan_interval_ms: 60_000,
+            deid: None,
+            max_history_entries: 16,
+            max_inflight_bytes: 64 * 1024 * 1024,
+        },
+        Some(Arc::clone(&store)),
+        Some(Arc::clone(&webhooks)),
+        Some(Arc::clone(&metrics)),
+    )
+    .unwrap();
+
+    let phantom_files = dicom_lance::phantom::generate_phantom_dicom_files(&phantom_dir).unwrap();
+    let ct_file = phantom_files
+        .into_iter()
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|s| s.starts_with("ct_"))
+        })
+        .unwrap();
+    let ct_bytes = std::fs::read(&ct_file).unwrap();
+    spooler
+        .accept_sop(dicom_lance::spool::SopEnvelope {
+            sop_class_uid: "1.2.840.10008.5.1.4.1.1.2".to_string(),
+            sop_instance_uid: format!("{}.1", dicom_lance::phantom::CT_SERIES_UID),
+            transfer_syntax_uid: "1.2.840.10008.1.2.1".to_string(),
+            study_instance_uid: Some(dicom_lance::phantom::CT_STUDY_UID.to_string()),
+            series_instance_uid: Some(dicom_lance::phantom::CT_SERIES_UID.to_string()),
+            calling_ae: Some("CT_SCANNER_01".to_string()),
+            called_ae: Some("TOMO_GW".to_string()),
+            association_id: Some(9),
+            payload: dicom_lance::spool::SpoolPayload::Part10Bytes(bytes::Bytes::from(ct_bytes)),
+        })
+        .await
+        .unwrap();
+
+    let mut cfg = ServerConfig {
+        read_tokens: vec!["tok-read".to_string()],
+        annotate_tokens: vec!["tok-annotate".to_string()],
+        admin_tokens: vec!["tok-admin".to_string()],
+        dimse_ae_title: Some("TOMO_GW".to_string()),
+        dimse_port: Some(11112),
+        ingest_mode: dicom_lance::spool::IngestMode::Both,
+        ..ServerConfig::default()
+    };
+    cfg.dimse_move_destinations
+        .insert("LOCAL_SCP".to_string(), scp_addr.to_string());
+    cfg.dimse_move_destinations.insert(
+        "LOCAL_STOW".to_string(),
+        format!("stow://user:secret@{stow_addr}/dicomweb/studies"),
+    );
+    cfg.dimse_move_destinations
+        .insert("DEAD_PACS".to_string(), dead_addr.to_string());
+
+    let app = dicom_lance::api::build_router_with_gateway_services(
+        Arc::clone(&store),
+        None,
+        cfg,
+        Arc::clone(&metrics),
+        jobs,
+        audit,
+        webhooks,
+        Some(Arc::clone(&spooler)),
+    );
+
+    // RBAC: Read and Annotate must get 403 Forbidden on both control-plane endpoints
+    for tok in ["tok-read", "tok-annotate"] {
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/gateway/peers/LOCAL_SCP/test")
+                    .header("Authorization", format!("Bearer {tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::FORBIDDEN);
+
+        let r2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/gateway/spool/flush")
+                    .header("Authorization", format!("Bearer {tok}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::FORBIDDEN);
+    }
+
+    // Admin: live DIMSE C-ECHO probe succeeds
+    let echo_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/gateway/peers/LOCAL_SCP/test")
+                .header("Authorization", "Bearer tok-admin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(echo_res.status(), StatusCode::OK);
+    let echo_json: serde_json::Value =
+        serde_json::from_slice(&echo_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(echo_json["ok"], true);
+    assert_eq!(echo_json["protocol"], "dimse");
+    assert_eq!(echo_json["dimse_status"], 0);
+
+    // Admin: STOW-RS OPTIONS probe succeeds and strips credentials
+    let stow_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/gateway/peers/LOCAL_STOW/test")
+                .header("Authorization", "Bearer tok-admin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stow_res.status(), StatusCode::OK);
+    let stow_body =
+        String::from_utf8(stow_res.into_body().collect().await.unwrap().to_bytes().to_vec())
+            .unwrap();
+    assert!(
+        !stow_body.contains("secret") && !stow_body.contains("user:"),
+        "STOW-RS probe response must not leak URL credentials: {stow_body}"
+    );
+    let stow_json: serde_json::Value = serde_json::from_str(&stow_body).unwrap();
+    assert_eq!(stow_json["ok"], true);
+    assert_eq!(stow_json["protocol"], "stow_rs");
+    assert_eq!(stow_json["http_status"], 204);
+
+    // Admin: unreachable DIMSE peer returns ok: false with detail
+    let dead_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/gateway/peers/DEAD_PACS/test")
+                .header("Authorization", "Bearer tok-admin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dead_res.status(), StatusCode::OK);
+    let dead_json: serde_json::Value =
+        serde_json::from_slice(&dead_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(dead_json["ok"], false);
+    assert!(!dead_json["detail"].as_str().unwrap_or("").is_empty());
+
+    // Admin: unknown peer returns 404
+    let unknown_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/gateway/peers/UNKNOWN/test")
+                .header("Authorization", "Bearer tok-admin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unknown_res.status(), StatusCode::NOT_FOUND);
+
+    // Read status to grab zero-PHI study hash, then flush by hash
+    let status_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/gateway/status")
+                .header("Authorization", "Bearer tok-read")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status_res.status(), StatusCode::OK);
+    let status_json: serde_json::Value =
+        serde_json::from_slice(&status_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let study_hash = status_json["spool"]["inflight_studies"][0]["study_uid_sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let flush_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/gateway/spool/flush")
+                .header("Authorization", "Bearer tok-admin")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "study_uid_hash": study_hash }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(flush_res.status(), StatusCode::OK);
+    let flush_body =
+        String::from_utf8(flush_res.into_body().collect().await.unwrap().to_bytes().to_vec())
+            .unwrap();
+    assert!(
+        !flush_body.contains(dicom_lance::phantom::CT_STUDY_UID),
+        "raw StudyInstanceUID must never leak in spool flush response"
+    );
+    let flush_json: serde_json::Value = serde_json::from_str(&flush_body).unwrap();
+    assert_eq!(flush_json["flushed_studies"], 1);
+    assert_eq!(flush_json["total_sops"], 1);
+
+    let after_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/gateway/status")
+                .header("Authorization", "Bearer tok-read")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let after_json: serde_json::Value =
+        serde_json::from_slice(&after_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(after_json["spool"]["inflight_studies_count"], 0);
+    assert_eq!(after_json["spool"]["recent_assemblies"].as_array().unwrap().len(), 1);
+
+    // Metrics check
+    let metrics_res = app
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .header("Authorization", "Bearer tok-read")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(metrics_res.status(), StatusCode::OK);
+    let metrics_text =
+        String::from_utf8(metrics_res.into_body().collect().await.unwrap().to_bytes().to_vec())
+            .unwrap();
+    assert!(metrics_text.contains("dicom_lance_gateway_peer_tests_total"));
+    assert!(metrics_text.contains("dicom_lance_spool_manual_flushes_total 1"));
+
+    let _ = scp_tx.send(true);
+    let _ = stow_tx.send(());
+    let _ = scp_handle.await;
+    let _ = stow_handle.await;
+    spooler.shutdown().await.unwrap();
+}

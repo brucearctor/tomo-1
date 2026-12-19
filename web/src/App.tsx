@@ -39,6 +39,8 @@ import {
   fetchStats,
   fetchWebhooks,
   fetchWorkitems,
+  flushGatewaySpool,
+  type GatewayPeerTestResponse,
   type GatewayStatusResponse,
   getAuthToken,
   importNiftiSegmentation,
@@ -56,6 +58,7 @@ import {
   runLakehouseSql,
   runRetentionPolicy,
   runSeriesInference,
+  testGatewayPeer,
   type SavedSqlQuery,
   saveSqlQuery,
   type ScBoundingBox,
@@ -375,6 +378,12 @@ export function App() {
   const [gatewayStatus, setGatewayStatus] = useState<GatewayStatusResponse | null>(null);
   const [gatewayLoading, setGatewayLoading] = useState(false);
   const [gatewayError, setGatewayError] = useState<string | null>(null);
+  const [gatewayPeerTesting, setGatewayPeerTesting] = useState<Record<string, boolean>>({});
+  const [gatewayPeerResults, setGatewayPeerResults] = useState<
+    Record<string, GatewayPeerTestResponse>
+  >({});
+  const [gatewayFlushing, setGatewayFlushing] = useState(false);
+  const [gatewayActionStatus, setGatewayActionStatus] = useState<string | null>(null);
 
   const loadGatewayStatus = useCallback(async () => {
     setGatewayLoading(true);
@@ -393,7 +402,56 @@ export function App() {
     }
   }, []);
 
+  const handleTestGatewayPeer = useCallback(async (aeTitle: string) => {
+    setGatewayError(null);
+    setGatewayActionStatus(null);
+    setGatewayPeerTesting((prev) => ({ ...prev, [aeTitle]: true }));
+    try {
+      const res = await testGatewayPeer(aeTitle);
+      setGatewayPeerResults((prev) => ({ ...prev, [aeTitle]: res }));
+      setGatewayActionStatus(
+        res.ok
+          ? `Peer ${aeTitle}: reachable (${res.latency_ms}ms)`
+          : `Peer ${aeTitle}: failed (${res.detail})`,
+      );
+    } catch (err) {
+      if (err instanceof ApiUnauthorizedError || err instanceof ApiForbiddenError) {
+        setGatewayError(err.message);
+      } else {
+        setGatewayError(err instanceof Error ? err.message : `Failed testing peer ${aeTitle}.`);
+      }
+    } finally {
+      setGatewayPeerTesting((prev) => ({ ...prev, [aeTitle]: false }));
+    }
+  }, []);
+
+  const handleFlushGatewaySpool = useCallback(
+    async (studyUidHash?: string) => {
+      setGatewayError(null);
+      setGatewayActionStatus(null);
+      setGatewayFlushing(true);
+      try {
+        const res = await flushGatewaySpool(studyUidHash);
+        const noun = res.flushed_studies === 1 ? 'study' : 'studies';
+        setGatewayActionStatus(
+          `Flushed ${res.flushed_studies} ${noun} (${res.total_sops} SOPs).`,
+        );
+        await loadGatewayStatus();
+      } catch (err) {
+        if (err instanceof ApiUnauthorizedError || err instanceof ApiForbiddenError) {
+          setGatewayError(err.message);
+        } else {
+          setGatewayError(err instanceof Error ? err.message : 'Failed to flush spool.');
+        }
+      } finally {
+        setGatewayFlushing(false);
+      }
+    },
+    [loadGatewayStatus],
+  );
+
   const openGatewayDialog = useCallback(() => {
+    setGatewayActionStatus(null);
     gatewayDialogRef.current?.showModal();
     void loadGatewayStatus();
   }, [loadGatewayStatus]);
@@ -6288,6 +6346,12 @@ export function App() {
             </div>
           )}
 
+          {gatewayActionStatus && (
+            <div className="status-banner" role="status" aria-live="polite">
+              {gatewayActionStatus}
+            </div>
+          )}
+
           {gatewayStatus && (() => {
             const formatBytes = (bytes: number): string => {
               if (bytes >= 1024 * 1024 * 1024) {
@@ -6467,29 +6531,66 @@ export function App() {
                             <th scope="col">Protocol</th>
                             <th scope="col">Endpoint</th>
                             <th scope="col">Prefetch</th>
+                            <th scope="col">Health</th>
                           </tr>
                         </thead>
                         <tbody>
-                          {gatewayStatus.peers.map((peer) => (
-                            <tr key={peer.ae_title}>
-                              <th scope="row">{peer.ae_title}</th>
-                              <td>
-                                <span
-                                  className={
-                                    peer.tls_enabled
-                                      ? 'gateway-proto-badge gateway-proto-tls'
-                                      : 'gateway-proto-badge'
-                                  }
-                                >
-                                  {protoLabel(peer.protocol)}
-                                </span>
-                              </td>
-                              <td>
-                                <code>{peer.endpoint}</code>
-                              </td>
-                              <td>{peer.supports_prefetch ? 'Yes' : 'Route only'}</td>
-                            </tr>
-                          ))}
+                          {gatewayStatus.peers.map((peer) => {
+                            const probe = gatewayPeerResults[peer.ae_title];
+                            const isTesting = Boolean(gatewayPeerTesting[peer.ae_title]);
+                            return (
+                              <tr key={peer.ae_title}>
+                                <th scope="row">{peer.ae_title}</th>
+                                <td>
+                                  <span
+                                    className={
+                                      peer.tls_enabled
+                                        ? 'gateway-proto-badge gateway-proto-tls'
+                                        : 'gateway-proto-badge'
+                                    }
+                                  >
+                                    {protoLabel(peer.protocol)}
+                                  </span>
+                                </td>
+                                <td>
+                                  <code>{peer.endpoint}</code>
+                                </td>
+                                <td>{peer.supports_prefetch ? 'Yes' : 'Route only'}</td>
+                                <td>
+                                  <div className="gateway-peer-health">
+                                    <button
+                                      type="button"
+                                      className="btn gateway-action-btn"
+                                      disabled={!canAdmin || isTesting}
+                                      title={
+                                        !canAdmin
+                                          ? 'Requires admin role'
+                                          : `Test ${peer.ae_title} connectivity`
+                                      }
+                                      aria-label={`Test peer ${peer.ae_title}`}
+                                      onClick={() => void handleTestGatewayPeer(peer.ae_title)}
+                                    >
+                                      {isTesting ? 'Testing...' : 'Test'}
+                                    </button>
+                                    {probe && (
+                                      <span
+                                        className={
+                                          probe.ok
+                                            ? 'gateway-probe-badge gateway-probe-ok'
+                                            : 'gateway-probe-badge gateway-probe-fail'
+                                        }
+                                        title={probe.detail}
+                                      >
+                                        {probe.ok
+                                          ? `Pass · ${probe.latency_ms}ms`
+                                          : `Fail · ${probe.latency_ms}ms`}
+                                      </span>
+                                    )}
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>
@@ -6497,41 +6598,81 @@ export function App() {
                 </div>
 
                 {gatewayStatus.spool.inflight_studies.length > 0 && (
-                  <div
-                    tabIndex={0}
-                    role="region"
-                    aria-labelledby="gateway-inflight-caption"
-                    className="sql-table-wrap responsive-table-wrap scroller"
-                  >
-                    <table className="sql-table responsive-gateway-inflight-table">
-                      <caption id="gateway-inflight-caption">
-                        Active Inflight Spool Studies (Zero-PHI)
-                      </caption>
-                      <thead>
-                        <tr>
-                          <th scope="col">Study Hash</th>
-                          <th scope="col">SOPs</th>
-                          <th scope="col">Assocs</th>
-                          <th scope="col">Age / Idle</th>
-                          <th scope="col">Calling AEs</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {gatewayStatus.spool.inflight_studies.map((s) => (
-                          <tr key={s.study_uid_sha256}>
-                            <th scope="row">
-                              <code>{s.study_uid_sha256.slice(0, 16)}</code>
-                            </th>
-                            <td>{s.sop_count}</td>
-                            <td>{s.released ? 'released' : s.active_associations}</td>
-                            <td>
-                              {s.age_ms}ms / {s.idle_ms}ms
-                            </td>
-                            <td>{s.calling_aes.join(', ') || '—'}</td>
+                  <div className="gateway-section">
+                    <div className="gateway-inflight-toolbar">
+                      <span className="study-meta">
+                        {gatewayStatus.spool.inflight_studies.length} inflight{' '}
+                        {gatewayStatus.spool.inflight_studies.length === 1 ? 'study' : 'studies'}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn gateway-action-btn"
+                        disabled={!canAdmin || gatewayFlushing}
+                        title={
+                          !canAdmin
+                            ? 'Requires admin role'
+                            : 'Force-assemble all inflight spooled studies now'
+                        }
+                        onClick={() => void handleFlushGatewaySpool()}
+                      >
+                        {gatewayFlushing ? 'Flushing...' : 'Flush All'}
+                      </button>
+                    </div>
+                    <div
+                      tabIndex={0}
+                      role="region"
+                      aria-labelledby="gateway-inflight-caption"
+                      className="sql-table-wrap responsive-table-wrap scroller"
+                    >
+                      <table className="sql-table responsive-gateway-inflight-table">
+                        <caption id="gateway-inflight-caption">
+                          Active Inflight Spool Studies (Zero-PHI)
+                        </caption>
+                        <thead>
+                          <tr>
+                            <th scope="col">Study Hash</th>
+                            <th scope="col">SOPs</th>
+                            <th scope="col">Assocs</th>
+                            <th scope="col">Age / Idle</th>
+                            <th scope="col">Calling AEs</th>
+                            <th scope="col">Action</th>
                           </tr>
-                        ))}
-                      </tbody>
-                    </table>
+                        </thead>
+                        <tbody>
+                          {gatewayStatus.spool.inflight_studies.map((s) => (
+                            <tr key={s.study_uid_sha256}>
+                              <th scope="row">
+                                <code>{s.study_uid_sha256.slice(0, 16)}</code>
+                              </th>
+                              <td>{s.sop_count}</td>
+                              <td>{s.released ? 'released' : s.active_associations}</td>
+                              <td>
+                                {s.age_ms}ms / {s.idle_ms}ms
+                              </td>
+                              <td>{s.calling_aes.join(', ') || '—'}</td>
+                              <td>
+                                <button
+                                  type="button"
+                                  className="btn gateway-action-btn"
+                                  disabled={!canAdmin || gatewayFlushing}
+                                  title={
+                                    !canAdmin
+                                      ? 'Requires admin role'
+                                      : 'Force-assemble this inflight study now'
+                                  }
+                                  aria-label={`Flush study ${s.study_uid_sha256.slice(0, 16)}`}
+                                  onClick={() =>
+                                    void handleFlushGatewaySpool(s.study_uid_sha256)
+                                  }
+                                >
+                                  Flush
+                                </button>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
                   </div>
                 )}
 

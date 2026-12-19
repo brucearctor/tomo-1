@@ -2548,6 +2548,78 @@ dialog.upload-dialog.sql-dialog {
   color: var(--badge-text);
 }
 
+.gateway-peer-health {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.gateway-inflight-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.gateway-action-btn {
+  min-height: 28px;
+  min-width: 48px;
+  padding: 0.25rem 0.6rem;
+  font-size: 0.78rem;
+  white-space: nowrap;
+}
+
+.gateway-probe-badge {
+  display: inline-block;
+  padding: 0.12rem 0.45rem;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  border: 1px solid var(--border-color);
+  white-space: nowrap;
+}
+
+.gateway-probe-ok {
+  background-color: #dcfce7;
+  color: #166534;
+  border-color: #15803d;
+}
+
+.gateway-probe-fail {
+  background-color: #fee2e2;
+  color: #991b1b;
+  border-color: #b91c1c;
+}
+
+@media (prefers-color-scheme: dark) {
+  .gateway-probe-ok {
+    background-color: #052e16;
+    color: #86efac;
+    border-color: #22c55e;
+  }
+
+  .gateway-probe-fail {
+    background-color: #450a0a;
+    color: #fca5a5;
+    border-color: #ef4444;
+  }
+}
+
+@supports (color: light-dark(white, black)) {
+  .gateway-probe-ok {
+    background-color: light-dark(#dcfce7, #052e16);
+    color: light-dark(#166534, #86efac);
+    border-color: light-dark(#15803d, #22c55e);
+  }
+
+  .gateway-probe-fail {
+    background-color: light-dark(#fee2e2, #450a0a);
+    color: light-dark(#991b1b, #fca5a5);
+    border-color: light-dark(#b91c1c, #ef4444);
+  }
+}
+
 .responsive-gateway-table,
 .responsive-gateway-inflight-table,
 .responsive-gateway-recent-table {
@@ -2559,6 +2631,7 @@ dialog.upload-dialog.sql-dialog {
   --label-2: "Protocol";
   --label-3: "Endpoint";
   --label-4: "Prefetch";
+  --label-5: "Health";
 }
 
 .responsive-gateway-inflight-table {
@@ -2566,6 +2639,7 @@ dialog.upload-dialog.sql-dialog {
   --label-3: "Assocs";
   --label-4: "Age / Idle";
   --label-5: "Calling AEs";
+  --label-6: "Action";
 }
 
 .responsive-gateway-recent-table {
@@ -2664,6 +2738,7 @@ dialog.upload-dialog.sql-dialog {
     font-weight: 600;
   }
 
+  .responsive-gateway-table td:nth-child(5)::before,
   .responsive-gateway-inflight-table td:nth-child(5)::before,
   .responsive-gateway-recent-table td:nth-child(5)::before {
     content: var(--label-5) ": ";
@@ -2671,6 +2746,7 @@ dialog.upload-dialog.sql-dialog {
     font-weight: 600;
   }
 
+  .responsive-gateway-inflight-table td:nth-child(6)::before,
   .responsive-gateway-recent-table td:nth-child(6)::before {
     content: var(--label-6) ": ";
     color: var(--text-muted);

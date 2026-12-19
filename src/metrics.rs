@@ -96,6 +96,10 @@ pub fn classify_http_route(path: &str) -> &'static str {
         }
         "/api/webhooks" => "/api/webhooks",
         "/api/gateway/status" => "/api/gateway/status",
+        "/api/gateway/spool/flush" => "/api/gateway/spool/flush",
+        p if p.starts_with("/api/gateway/peers/") && p.ends_with("/test") => {
+            "/api/gateway/peers/{ae}/test"
+        }
         p if p.starts_with("/api/webhooks/") => {
             if p.ends_with("/test") {
                 "/api/webhooks/{id}/test"
@@ -308,6 +312,8 @@ pub struct AppMetrics {
     spool_studies_active: AtomicI64,
     prefetch_runs_total: RwLock<BTreeMap<&'static str, u64>>,
     prefetch_priors_moved_total: AtomicU64,
+    gateway_peer_tests_total: RwLock<BTreeMap<(String, &'static str), u64>>,
+    spool_manual_flushes_total: AtomicU64,
 }
 
 impl Default for AppMetrics {
@@ -363,6 +369,8 @@ impl AppMetrics {
             spool_studies_active: AtomicI64::new(0),
             prefetch_runs_total: RwLock::new(BTreeMap::new()),
             prefetch_priors_moved_total: AtomicU64::new(0),
+            gateway_peer_tests_total: RwLock::new(BTreeMap::new()),
+            spool_manual_flushes_total: AtomicU64::new(0),
         }
     }
 
@@ -557,6 +565,17 @@ impl AppMetrics {
             self.prefetch_priors_moved_total
                 .fetch_add(priors_moved, Ordering::Relaxed);
         }
+    }
+
+    pub fn record_gateway_peer_test(&self, protocol: &str, outcome: &'static str) {
+        if let Ok(mut map) = self.gateway_peer_tests_total.write() {
+            *map.entry((protocol.to_string(), outcome)).or_insert(0) += 1;
+        }
+    }
+
+    pub fn record_spool_manual_flush(&self) {
+        self.spool_manual_flushes_total
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Returns a live snapshot of DIMSE, routing, STOW-RS, and prefetch counters.
@@ -1024,6 +1043,38 @@ impl AppMetrics {
                 );
             }
         }
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_gateway_peer_tests_total Total gateway peer connectivity probes by protocol and outcome."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE dicom_lance_gateway_peer_tests_total counter"
+        );
+        if let Ok(map) = self.gateway_peer_tests_total.read() {
+            for ((protocol, outcome), count) in map.iter() {
+                let proto_escaped = escape_prom_label_value(protocol);
+                let _ = writeln!(
+                    out,
+                    "dicom_lance_gateway_peer_tests_total{{protocol=\"{proto_escaped}\",outcome=\"{outcome}\"}} {count}"
+                );
+            }
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_spool_manual_flushes_total Total manual admin WAL study spooler flushes."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE dicom_lance_spool_manual_flushes_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "dicom_lance_spool_manual_flushes_total {}",
+            self.spool_manual_flushes_total.load(Ordering::Relaxed)
+        );
 
         let (sc_buckets, sc_count, sc_sum) = self.study_complete_duration.snapshot();
         let _ = writeln!(

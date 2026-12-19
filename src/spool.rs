@@ -341,6 +341,24 @@ pub struct SpoolRecentAssembly {
     pub assembled_at_micros: i64,
 }
 
+impl From<&AssembledStudySummary> for SpoolRecentAssembly {
+    fn from(summary: &AssembledStudySummary) -> Self {
+        Self {
+            study_uid_sha256: summary.study_uid_sha256.clone(),
+            ingest_mode: summary.ingest_mode,
+            sop_count: summary.sop_count,
+            series_count: summary.series_count,
+            modalities: summary.modalities.clone(),
+            calling_aes: summary.calling_aes.clone(),
+            receive_count: summary.receive_count,
+            is_duplicate_resend: summary.is_duplicate_resend,
+            lance_series_ingested: summary.lance_series_ingested,
+            lance_frames_ingested: summary.lance_frames_ingested,
+            assembled_at_micros: summary.assembled_at_micros,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpoolStatusSnapshot {
     pub enabled: bool,
@@ -1101,6 +1119,27 @@ impl StudySpooler {
             st.pending.keys().cloned().collect()
         };
         self.flush_study_keys(all_uids).await
+    }
+
+    /// Immediately flushes a single pending study matched by its zero-PHI SHA-256 study hash.
+    /// Returns `Ok(None)` if no inflight study matches `study_uid_sha256`.
+    pub async fn flush_by_study_hash(
+        &self,
+        study_uid_sha256: &str,
+    ) -> Result<Option<AssembledStudySummary>, SpoolError> {
+        let needle = study_uid_sha256.trim();
+        let matched_uid = {
+            let st = self.state.lock().await;
+            st.pending
+                .iter()
+                .find(|(_, study)| study.study_uid_sha256.eq_ignore_ascii_case(needle))
+                .map(|(uid, _)| uid.clone())
+        };
+        let Some(uid) = matched_uid else {
+            return Ok(None);
+        };
+        let flushed = self.flush_study_keys(vec![uid]).await?;
+        Ok(flushed.into_iter().next())
     }
 
     /// Gracefully stops the background debouncer task and flushes any remaining pending studies.

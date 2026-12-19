@@ -120,6 +120,8 @@ pub fn required_role_for_request(method: &Method, path: &str) -> Role {
         || path == "/api/deid/preview"
         || path == "/api/webhooks"
         || path.starts_with("/api/webhooks/")
+        || path == "/api/gateway/spool/flush"
+        || (path.starts_with("/api/gateway/peers/") && path.ends_with("/test"))
         || path.starts_with("/api/maintenance/")
         || path.starts_with("/api/ingest/")
         || path == "/api/cache/invalidate"

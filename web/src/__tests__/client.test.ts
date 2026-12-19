@@ -29,6 +29,7 @@ import {
   downloadStudyZip,
   fetchAuditLog,
   fetchGatewayStatus,
+  flushGatewaySpool,
   fetchDatasetVersions,
   fetchFhirTasks,
   fetchInferenceModels,
@@ -64,6 +65,7 @@ import {
   startCompactJob,
   startReembedJob,
   stowDicomParts,
+  testGatewayPeer,
   testWebhookTarget,
   updateSeriesTags,
   uploadDicomFiles,
@@ -2177,6 +2179,74 @@ describe('DICOM Lance API helpers', () => {
       fetchImpl: async () => new Response('forbidden', { status: 403 }),
     });
     await expect(fetchGatewayStatus()).rejects.toBeInstanceOf(ApiForbiddenError);
+  });
+
+  it('POSTs /api/gateway/peers/{ae}/test and /api/gateway/spool/flush with RBAC error handling', async () => {
+    const calls: Array<{ url: string; method: string; body?: string }> = [];
+    configureApiClient({
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        calls.push({
+          url,
+          method: init?.method ?? 'GET',
+          body: typeof init?.body === 'string' ? init.body : undefined,
+        });
+        if (url.endsWith('/test')) {
+          return new Response(
+            JSON.stringify({
+              ae_title: 'PACS_ARCHIVE',
+              protocol: 'dimse_tls',
+              endpoint: 'tls://10.0.0.10:2762',
+              tls_enabled: true,
+              ok: true,
+              latency_ms: 12,
+              dimse_status: 0,
+              detail: 'C-ECHO success (0x0000)',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            flushed_studies: 1,
+            total_sops: 8,
+            assembled: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      },
+    });
+
+    const probe = await testGatewayPeer('PACS_ARCHIVE');
+    expect(calls[0]).toEqual({
+      url: '/api/gateway/peers/PACS_ARCHIVE/test',
+      method: 'POST',
+      body: undefined,
+    });
+    expect(probe.ok).toBe(true);
+    expect(probe.latency_ms).toBe(12);
+
+    const flushAll = await flushGatewaySpool();
+    expect(calls[1]).toEqual({
+      url: '/api/gateway/spool/flush',
+      method: 'POST',
+      body: '{}',
+    });
+    expect(flushAll.flushed_studies).toBe(1);
+
+    const hash = 'a'.repeat(64);
+    await flushGatewaySpool(hash);
+    expect(calls[2]).toEqual({
+      url: '/api/gateway/spool/flush',
+      method: 'POST',
+      body: JSON.stringify({ study_uid_hash: hash }),
+    });
+
+    configureApiClient({
+      fetchImpl: async () => new Response('forbidden', { status: 403 }),
+    });
+    await expect(testGatewayPeer('PACS_ARCHIVE')).rejects.toBeInstanceOf(ApiForbiddenError);
+    await expect(flushGatewaySpool()).rejects.toBeInstanceOf(ApiForbiddenError);
   });
 
   afterEach(() => {

@@ -2321,3 +2321,51 @@ export async function fetchGatewayStatus(): Promise<GatewayStatusResponse> {
   }
   return (await res.json()) as GatewayStatusResponse;
 }
+
+export interface GatewayPeerTestResponse {
+  ae_title: string;
+  protocol: string;
+  endpoint: string;
+  tls_enabled: boolean;
+  ok: boolean;
+  latency_ms: number;
+  dimse_status?: number;
+  http_status?: number;
+  detail: string;
+}
+
+export interface GatewaySpoolFlushResponse {
+  flushed_studies: number;
+  total_sops: number;
+  assembled: SpoolRecentAssembly[];
+}
+
+export async function testGatewayPeer(aeTitle: string): Promise<GatewayPeerTestResponse> {
+  const res = await apiFetch(`/api/gateway/peers/${encodeURIComponent(aeTitle)}/test`, {
+    method: 'POST',
+    headers: { Accept: 'application/json' },
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`Failed testing peer ${aeTitle} (${res.status}): ${body}`);
+  }
+  return (await res.json()) as GatewayPeerTestResponse;
+}
+
+export async function flushGatewaySpool(
+  studyUidHash?: string,
+): Promise<GatewaySpoolFlushResponse> {
+  const res = await apiFetch('/api/gateway/spool/flush', {
+    method: 'POST',
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(studyUidHash ? { study_uid_hash: studyUidHash } : {}),
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`Failed flushing spool (${res.status}): ${body}`);
+  }
+  return (await res.json()) as GatewaySpoolFlushResponse;
+}

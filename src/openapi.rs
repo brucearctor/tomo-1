@@ -83,6 +83,48 @@ pub fn build_openapi_spec() -> Value {
     );
     add_path(
         &mut paths,
+        "/api/gateway/peers/{ae}/test",
+        json!({
+            "post": op(
+                "Run live DIMSE C-ECHO or STOW-RS connectivity probe against a configured gateway peer",
+                "admin",
+                &["Gateway"],
+                Some(json!({
+                    "parameters": [
+                        { "name": "ae", "in": "path", "required": true, "schema": { "type": "string" } }
+                    ]
+                })),
+            )
+        }),
+    );
+    add_path(
+        &mut paths,
+        "/api/gateway/spool/flush",
+        json!({
+            "post": op(
+                "Force-flush all or one inflight WAL study spooler batch by zero-PHI SHA-256 hash",
+                "admin",
+                &["Gateway"],
+                Some(json!({
+                    "requestBody": {
+                        "required": false,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "study_uid_hash": { "type": "string", "description": "Optional 64-char hex SHA-256 study digest to flush a single inflight study" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                })),
+            )
+        }),
+    );
+    add_path(
+        &mut paths,
         "/api/audit",
         json!({
             "get": op(
