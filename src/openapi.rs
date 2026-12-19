@@ -166,8 +166,8 @@ pub fn build_openapi_spec() -> Value {
         &mut paths,
         "/api/search",
         json!({
-            "get": op("Hybrid BM25 + 768-d vector study search with facet & tag filters", "read", &["Search"], None),
-            "post": op("Hybrid BM25 + 768-d vector study search (JSON body)", "read", &["Search"], None)
+            "get": op("Hybrid BM25 + 768-d vector study search with facet, tag, and acquisition filters (manufacturer, institution, protocol, kernel, max_slice_thickness_mm, max_ctdi_vol)", "read", &["Search"], None),
+            "post": op("Hybrid BM25 + 768-d vector study search (JSON body) with facet, tag, and acquisition filters", "read", &["Search"], None)
         }),
     );
     add_path(

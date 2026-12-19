@@ -2857,4 +2857,197 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
     expect(storageCounts).toEqual({ local: 0, session: 0, cookies: '' });
     expect(errors).toEqual([]);
   });
+
+  test('surfaces acquisition metadata in sidebar, search facets, Header inspector, and Cohort Analytics with Axe WCAG 2.2 AA and Zero Browser Storage', async ({
+    page,
+  }) => {
+    const acqStudy = {
+      study_instance_uid: STUDY_UID,
+      patient_id: 'PAT-ONC-001',
+      patient_name: 'Rivera^Elena',
+      accession_number: 'ACC-CT-2026-0142',
+      study_date: '20261115',
+      study_description: 'CT Chest w/ Contrast',
+      modalities: ['CT'],
+      max_score: null,
+      series: [
+        {
+          study_instance_uid: STUDY_UID,
+          series_instance_uid: CT_SERIES_UID,
+          patient_id: 'PAT-ONC-001',
+          patient_name: 'Rivera^Elena',
+          accession_number: 'ACC-CT-2026-0142',
+          study_date: '20261115',
+          study_description: 'CT Chest w/ Contrast',
+          modality: 'CT',
+          body_part_examined: 'CHEST',
+          series_number: 1,
+          series_description: 'Axial Lung 2.5mm',
+          instance_count: 1,
+          frame_count: 1,
+          rows: 64,
+          columns: 64,
+          spacing_x_mm: 1,
+          spacing_y_mm: 1,
+          spacing_z_mm: 2.5,
+          window_center_default: -600,
+          window_width_default: 1500,
+          is_volumetric: true,
+          sr_text: '',
+          cohort_tags: ['baseline'],
+          thumbnail_url: null,
+          score: null,
+          institution_name: 'Tomo Clinical Research Hospital',
+          station_name: 'CT-THORAX-01',
+          device_serial_number: 'SN-FORCE-9042',
+          manufacturer: 'Siemens Healthineers',
+          manufacturer_model_name: 'SOMATOM Force',
+          scanner_software_version: 'syngo CT VB20A',
+          protocol_name: 'CHEST_LOWDOSE_CONTRAST',
+          convolution_kernel: 'Br40f',
+          reconstruction_method: 'ADMIRE',
+          slice_thickness_mm: 2.5,
+          ctdi_vol: 6.4,
+        },
+      ],
+    };
+
+    const searchUrls: string[] = [];
+    await page.route('**/api/events*', (route) =>
+      route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+        },
+        body: 'event: connected\ndata: {"ok":true}\n\n',
+      }),
+    );
+
+    await page.route('**/api/stats', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          data_dir: '/tmp/mock',
+          embedder: 'local-multimodal-768',
+          blob_v2_kind_sample: 'Packed',
+          blob_v2_inline_threshold_bytes: 4096,
+          available_body_parts: ['CHEST'],
+          available_tags: ['baseline'],
+          available_manufacturers: ['Siemens Healthineers'],
+          available_institutions: ['Tomo Clinical Research Hospital'],
+          available_protocols: ['CHEST_LOWDOSE_CONTRAST'],
+          available_kernels: ['Br40f'],
+          series_dataset: {
+            exists: true,
+            version: 2,
+            row_count: 1,
+            fragment_count: 1,
+            storage_version: '2.2',
+            indexes: ['searchable_text_fts'],
+          },
+          frames_dataset: {
+            exists: true,
+            version: 2,
+            row_count: 1,
+            fragment_count: 1,
+            storage_version: '2.2',
+            indexes: ['frames_series_uid_btree'],
+          },
+        }),
+      }),
+    );
+
+    await page.route('**/api/search*', (route) => {
+      searchUrls.push(route.request().url());
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ mode: 'hybrid', studies: [acqStudy] }),
+      });
+    });
+
+    await page.route(`**/dicomweb/studies/${STUDY_UID}/series/${CT_SERIES_UID}/instances/*/metadata`, (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/dicom+json',
+        body: JSON.stringify([
+          {
+            '00080070': { vr: 'LO', Value: ['Siemens Healthineers'] },
+            '00181210': { vr: 'SH', Value: ['Br40f'] },
+          },
+        ]),
+      }),
+    );
+
+    const errors = collectErrors(page);
+    await page.goto('/');
+
+    // 1. Sidebar series acquisition subtitle
+    await expect(
+      page.getByText('Siemens Healthineers SOMATOM Force · Br40f · 2.5 mm · 6.4 mGy'),
+    ).toBeVisible();
+
+    // 2. Expand facet filters, fill Manufacturer + Max CTDIvol, verify query params
+    await page.getByText('Acquisition, Date & Body Part Filters').click();
+    await page.locator('#facet-manufacturer').fill('Siemens Healthineers');
+    await page.locator('#facet-max-ctdi').fill('10');
+    await page.getByRole('button', { name: 'Apply Filters' }).click();
+
+    await expect
+      .poll(() =>
+        searchUrls.some(
+          (u) =>
+            u.includes('manufacturer=Siemens+Healthineers') && u.includes('max_ctdi_vol=10'),
+        ),
+      )
+      .toBe(true);
+
+    // 3. Open Header inspector and verify Acquisition Specifications <dl>
+    await page.getByRole('button', { name: 'Header', exact: true }).click();
+    const acqSection = page.getByRole('region', { name: 'Acquisition Specifications' });
+    await expect(acqSection).toBeVisible();
+    await expect(acqSection.getByText('Siemens Healthineers SOMATOM Force')).toBeVisible();
+    await expect(acqSection.getByText('Br40f')).toBeVisible();
+    await expect(acqSection.getByText('6.4 mGy')).toBeVisible();
+    await page.getByRole('button', { name: 'Close', exact: true }).click();
+
+    // 4. Open Cohort Analytics modal, verify KPIs, chart, responsive table, and Axe WCAG 2.2 AA
+    await page.getByRole('button', { name: 'Analytics', exact: true }).click();
+    const analyticsDialog = page.getByRole('dialog', { name: /Cohort Lakehouse Analytics/i });
+    await expect(analyticsDialog).toBeVisible();
+    await expect(analyticsDialog.getByText('Median Slice')).toBeVisible();
+    await expect(analyticsDialog.getByText('2.5 mm')).toBeVisible();
+    await expect(analyticsDialog.getByText('Median CTDIvol')).toBeVisible();
+    await expect(analyticsDialog.getByText('6.4 mGy')).toBeVisible();
+    await expect(
+      analyticsDialog.getByRole('heading', { name: 'Series by Manufacturer' }),
+    ).toBeVisible();
+    await expect(
+      analyticsDialog.getByRole('region', {
+        name: /Acquisition Parameters by Scanner & Protocol/i,
+      }),
+    ).toBeVisible();
+
+    const acqA11y = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+      .options({ rules: { 'target-size': { enabled: true } } })
+      .analyze();
+    expect(acqA11y.violations).toEqual([]);
+
+    // 5. Click 1-click manufacturer pivot button closes dialog and searches with manufacturer
+    await analyticsDialog
+      .getByRole('button', { name: 'Filter Siemens Healthineers (1)' })
+      .click();
+    await expect(analyticsDialog).toBeHidden();
+
+    const storageCounts = await page.evaluate(() => ({
+      local: window.localStorage.length,
+      session: window.sessionStorage.length,
+      cookies: document.cookie,
+    }));
+    expect(storageCounts).toEqual({ local: 0, session: 0, cookies: '' });
+    expect(errors).toEqual([]);
+  });
 });

@@ -2263,7 +2263,7 @@ dialog.upload-dialog.sql-dialog {
 
 .analytics-kpis {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
   gap: 0.55rem;
 }
 
@@ -2370,5 +2370,152 @@ dialog.upload-dialog.sql-dialog {
   background-color: var(--bg-surface);
   font-size: 0.8rem;
 }
+
+.series-acq-sub {
+  font-size: 0.72rem;
+  color: #93c5fd;
+  line-height: 1.25;
+}
+
+.acq-inspector-section {
+  border: 1px solid var(--border-color);
+  border-radius: 0.45rem;
+  padding: 0.55rem 0.65rem;
+  background-color: var(--bg-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.acq-inspector-title {
+  margin: 0;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: #cbd5e1;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.acq-spec-grid {
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.4rem 0.65rem;
+}
+
+.acq-spec-item {
+  display: flex;
+  flex-direction: column;
+  gap: 0.08rem;
+  min-width: 0;
+}
+
+.acq-spec-item dt {
+  font-size: 0.68rem;
+  color: #94a3b8;
+}
+
+.acq-spec-item dd {
+  margin: 0;
+  font-size: 0.76rem;
+  color: #f1f5f9;
+  word-break: break-word;
+}
+
+.responsive-table-wrap {
+  container-type: inline-size;
+  max-block-size: min(360px, 50vh);
+  overflow: auto;
+}
+
+.responsive-acq-table {
+  border-collapse: separate;
+  border-spacing: 0;
+  --label-2: "Protocol";
+  --label-3: "Kernel";
+  --label-4: "Series";
+  --label-5: "Slice (mm)";
+  --label-6: "CTDIvol (mGy)";
+}
+
+.responsive-acq-table caption {
+  text-align: start;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: #e2e8f0;
+  padding: 0.4rem 0.5rem;
+}
+
+.responsive-acq-table thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+}
+
+.responsive-acq-table tbody th {
+  position: sticky;
+  inset-inline-start: 0;
+  background-color: var(--bg-surface);
+}
+
+@container (width < 560px) {
+  .responsive-acq-table,
+  .responsive-acq-table thead,
+  .responsive-acq-table tbody,
+  .responsive-acq-table tr,
+  .responsive-acq-table th,
+  .responsive-acq-table td {
+    display: block;
+  }
+
+  .responsive-acq-table thead {
+    display: none;
+  }
+
+  .responsive-acq-table tr {
+    margin-block-end: 0.75rem;
+    border: 1px solid var(--border-color);
+    border-radius: 0.4rem;
+    padding: 0.25rem;
+  }
+
+  .responsive-acq-table tbody th {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 2;
+    background-color: var(--bg-elevated);
+  }
+
+  .responsive-acq-table td:nth-child(2)::before {
+    content: var(--label-2) ": ";
+    color: #94a3b8;
+    font-weight: 600;
+  }
+
+  .responsive-acq-table td:nth-child(3)::before {
+    content: var(--label-3) ": ";
+    color: #94a3b8;
+    font-weight: 600;
+  }
+
+  .responsive-acq-table td:nth-child(4)::before {
+    content: var(--label-4) ": ";
+    color: #94a3b8;
+    font-weight: 600;
+  }
+
+  .responsive-acq-table td:nth-child(5)::before {
+    content: var(--label-5) ": ";
+    color: #94a3b8;
+    font-weight: 600;
+  }
+
+  .responsive-acq-table td:nth-child(6)::before {
+    content: var(--label-6) ": ";
+    color: #94a3b8;
+    font-weight: 600;
+  }
+}
+
 
 

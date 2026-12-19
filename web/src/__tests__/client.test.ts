@@ -150,10 +150,23 @@ describe('DICOM Lance API helpers', () => {
         studyDateTo: '2026-11-30',
         patientId: 'PAT-001',
         tag: 'Lung-RADS-4B',
+        manufacturer: 'Siemens Healthineers',
+        institution: 'Tomo Research Hospital',
+        protocol: 'CHEST_LOWDOSE_CONTRAST',
+        kernel: 'Br40f',
+        maxSliceThicknessMm: '2.5',
+        maxCtdiVol: 10,
       }),
     ).toBe(
-      '/api/search?q=nodule&modality=CT&body_part=CHEST&study_date_from=2026-11-01&study_date_to=2026-11-30&patient_id=PAT-001&tag=lung-rads-4b',
+      '/api/search?q=nodule&modality=CT&body_part=CHEST&study_date_from=2026-11-01&study_date_to=2026-11-30&patient_id=PAT-001&tag=lung-rads-4b&manufacturer=Siemens+Healthineers&institution=Tomo+Research+Hospital&protocol=CHEST_LOWDOSE_CONTRAST&kernel=Br40f&max_slice_thickness_mm=2.5&max_ctdi_vol=10',
     );
+    expect(
+      buildSearchUrl('', 'ALL', 'hybrid', {
+        manufacturer: 'ALL',
+        maxSliceThicknessMm: -2,
+        maxCtdiVol: 'invalid',
+      }),
+    ).toBe('/api/search');
   });
 
   it('constructs WADO-RS Cornerstone imageIds without trailing slashes', () => {

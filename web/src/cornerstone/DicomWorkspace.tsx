@@ -3762,6 +3762,66 @@ export function DicomWorkspace({
                   : 'N/A'}
               </code>
             </p>
+            {(() => {
+              const specs: Array<{ label: string; value: string }> = [];
+              const scanner = [series.manufacturer, series.manufacturer_model_name]
+                .map((s) => s?.trim())
+                .filter(Boolean)
+                .join(' ');
+              if (scanner) specs.push({ label: 'Scanner', value: scanner });
+              if (series.institution_name?.trim()) {
+                specs.push({ label: 'Institution', value: series.institution_name.trim() });
+              }
+              if (series.station_name?.trim()) {
+                specs.push({ label: 'Station', value: series.station_name.trim() });
+              }
+              if (series.protocol_name?.trim()) {
+                specs.push({ label: 'Protocol', value: series.protocol_name.trim() });
+              }
+              if (series.convolution_kernel?.trim()) {
+                specs.push({ label: 'Recon Kernel', value: series.convolution_kernel.trim() });
+              }
+              if (series.reconstruction_method?.trim()) {
+                specs.push({ label: 'Recon Method', value: series.reconstruction_method.trim() });
+              }
+              if (
+                typeof series.slice_thickness_mm === 'number' &&
+                Number.isFinite(series.slice_thickness_mm) &&
+                series.slice_thickness_mm > 0
+              ) {
+                specs.push({ label: 'Slice Thickness', value: `${series.slice_thickness_mm} mm` });
+              }
+              if (
+                typeof series.ctdi_vol === 'number' &&
+                Number.isFinite(series.ctdi_vol) &&
+                series.ctdi_vol > 0
+              ) {
+                specs.push({ label: 'CTDIvol', value: `${series.ctdi_vol} mGy` });
+              }
+              if (series.scanner_software_version?.trim()) {
+                specs.push({ label: 'Software', value: series.scanner_software_version.trim() });
+              }
+              if (series.device_serial_number?.trim()) {
+                specs.push({ label: 'Serial #', value: series.device_serial_number.trim() });
+              }
+              if (series.study_time?.trim()) {
+                specs.push({ label: 'Study Time', value: series.study_time.trim() });
+              }
+              if (specs.length === 0) return null;
+              return (
+                <section className="acq-inspector-section" aria-label="Acquisition Specifications">
+                  <h3 className="acq-inspector-title">Acquisition Specifications</h3>
+                  <dl className="acq-spec-grid">
+                    {specs.map((spec) => (
+                      <div key={spec.label} className="acq-spec-item">
+                        <dt>{spec.label}</dt>
+                        <dd>{spec.value}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                </section>
+              );
+            })()}
             {headerCopyStatus && (
               <div role="status" aria-live="polite" className="similar-status">
                 {headerCopyStatus}

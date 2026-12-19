@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use dicom_core::value::DataSetSequence;
-use dicom_core::{DataElement, Length, PrimitiveValue, VR};
+use dicom_core::{DataElement, Length, PrimitiveValue, Tag, VR};
 use dicom_dictionary_std::{tags, uids};
 use dicom_object::{FileMetaTableBuilder, InMemDicomObject, WithMetaError};
 
@@ -258,6 +258,20 @@ pub fn generate_phantom_dicom_files(out_dir: &Path) -> Result<Vec<PathBuf>, Phan
         put_str(&mut obj, tags::SERIES_INSTANCE_UID, VR::UI, CT_SERIES_UID);
         put_str(&mut obj, tags::MODALITY, VR::CS, "CT");
         put_str(&mut obj, tags::BODY_PART_EXAMINED, VR::CS, "CHEST");
+        put_str(&mut obj, Tag(0x0008, 0x0080), VR::LO, "Tomo Clinical Research Hospital");
+        put_str(&mut obj, Tag(0x0008, 0x1010), VR::SH, "CT-THORAX-01");
+        put_str(&mut obj, Tag(0x0018, 0x1000), VR::LO, "SN-FORCE-9042");
+        put_str(&mut obj, Tag(0x0008, 0x0070), VR::LO, "Siemens Healthineers");
+        put_str(&mut obj, Tag(0x0008, 0x1090), VR::LO, "SOMATOM Force");
+        put_str(&mut obj, Tag(0x0018, 0x1020), VR::LO, "syngo CT VB20A");
+        put_str(&mut obj, Tag(0x0018, 0x1030), VR::LO, "CHEST_LOWDOSE_CONTRAST");
+        put_str(&mut obj, Tag(0x0018, 0x1210), VR::SH, "Br40f");
+        put_str(&mut obj, Tag(0x0018, 0x9315), VR::CS, "ADMIRE");
+        obj.put_element(DataElement::new(
+            Tag(0x0018, 0x9345),
+            VR::FD,
+            PrimitiveValue::from(6.4_f64),
+        ));
         put_str(&mut obj, tags::SERIES_NUMBER, VR::IS, "1");
         put_str(
             &mut obj,
@@ -600,6 +614,13 @@ pub fn generate_phantom_dicom_files(out_dir: &Path) -> Result<Vec<PathBuf>, Phan
         put_str(&mut obj, tags::SERIES_INSTANCE_UID, VR::UI, MR_SERIES_UID);
         put_str(&mut obj, tags::MODALITY, VR::CS, "MR");
         put_str(&mut obj, tags::BODY_PART_EXAMINED, VR::CS, "BRAIN");
+        put_str(&mut obj, Tag(0x0008, 0x0080), VR::LO, "Tomo Neuro Imaging Center");
+        put_str(&mut obj, Tag(0x0008, 0x1010), VR::SH, "MR-NEURO-3T");
+        put_str(&mut obj, Tag(0x0018, 0x1000), VR::LO, "SN-SIGNA-3017");
+        put_str(&mut obj, Tag(0x0008, 0x0070), VR::LO, "GE MEDICAL SYSTEMS");
+        put_str(&mut obj, Tag(0x0008, 0x1090), VR::LO, "SIGNA Premier 3.0T");
+        put_str(&mut obj, Tag(0x0018, 0x1020), VR::LO, "RX29.1");
+        put_str(&mut obj, Tag(0x0018, 0x1030), VR::LO, "BRAIN_T1_MPRAGE_POST");
         put_str(&mut obj, tags::SERIES_NUMBER, VR::IS, "1");
         put_str(
             &mut obj,

@@ -11795,3 +11795,172 @@ async fn test_prior_study_prefetch_cfind_cmove_end_to_end() {
     let _ = remote_handle.await;
     let _ = local_handle.await;
 }
+
+#[tokio::test]
+async fn test_acquisition_metadata_search_facets_and_stats() {
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(DicomLanceStore::new(tmp.path()));
+    seed_phantoms_into_store(&store).await.unwrap();
+    let app = build_router(store.clone(), None);
+
+    // 1. /api/stats exposes populated acquisition facet lists from seeded phantoms
+    let stats_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/stats")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stats_res.status(), StatusCode::OK);
+    let stats_json: serde_json::Value =
+        serde_json::from_slice(&stats_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let mfrs = stats_json["available_manufacturers"].as_array().unwrap();
+    assert!(mfrs.iter().any(|v| v == "Siemens Healthineers"));
+    assert!(mfrs.iter().any(|v| v == "GE MEDICAL SYSTEMS"));
+    let insts = stats_json["available_institutions"].as_array().unwrap();
+    assert!(insts.iter().any(|v| v == "Tomo Clinical Research Hospital"));
+    assert!(insts.iter().any(|v| v == "Tomo Neuro Imaging Center"));
+    let protos = stats_json["available_protocols"].as_array().unwrap();
+    assert!(protos.iter().any(|v| v == "CHEST_LOWDOSE_CONTRAST"));
+    assert!(protos.iter().any(|v| v == "BRAIN_T1_MPRAGE_POST"));
+    let kernels = stats_json["available_kernels"].as_array().unwrap();
+    assert!(kernels.iter().any(|v| v == "Br40f"));
+
+    // 2. Case-insensitive manufacturer filter matches only Chest CT
+    let mfr_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/search?manufacturer=siemens%20healthineers")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mfr_res.status(), StatusCode::OK);
+    let mfr_json: serde_json::Value =
+        serde_json::from_slice(&mfr_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let studies = mfr_json["studies"].as_array().unwrap();
+    assert_eq!(studies.len(), 1);
+    let ct_ser = &studies[0]["series"][0];
+    assert_eq!(ct_ser["modality"], "CT");
+    assert_eq!(ct_ser["manufacturer"], "Siemens Healthineers");
+    assert_eq!(ct_ser["manufacturer_model_name"], "SOMATOM Force");
+    assert_eq!(ct_ser["convolution_kernel"], "Br40f");
+    assert_eq!(ct_ser["protocol_name"], "CHEST_LOWDOSE_CONTRAST");
+    assert_eq!(ct_ser["ctdi_vol"], 6.4);
+
+    // 3. Institution filter matches only Brain MR
+    let inst_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/search?institution=Tomo%20Neuro%20Imaging%20Center")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(inst_res.status(), StatusCode::OK);
+    let inst_json: serde_json::Value =
+        serde_json::from_slice(&inst_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let studies = inst_json["studies"].as_array().unwrap();
+    assert_eq!(studies.len(), 1);
+    assert_eq!(studies[0]["series"][0]["modality"], "MR");
+
+    // 4. Combined kernel + dose/thickness upper-bound filters
+    let ok_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/search?kernel=br40f&max_ctdi_vol=10.0&max_slice_thickness_mm=3.0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_res.status(), StatusCode::OK);
+    let ok_json: serde_json::Value =
+        serde_json::from_slice(&ok_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(ok_json["studies"].as_array().unwrap().len(), 1);
+
+    let low_dose_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/search?max_ctdi_vol=2.0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(low_dose_res.status(), StatusCode::OK);
+    let low_dose_json: serde_json::Value = serde_json::from_slice(
+        &low_dose_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(low_dose_json["studies"].as_array().unwrap().len(), 0);
+
+    let thin_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/search?max_slice_thickness_mm=2.0")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(thin_res.status(), StatusCode::OK);
+    let thin_json: serde_json::Value =
+        serde_json::from_slice(&thin_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(thin_json["studies"].as_array().unwrap().len(), 0);
+
+    // 5. POST /api/search JSON body supports acquisition filters
+    let post_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/search")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"protocol":"BRAIN_T1_MPRAGE_POST","max_slice_thickness_mm":3.5}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(post_res.status(), StatusCode::OK);
+    let post_json: serde_json::Value =
+        serde_json::from_slice(&post_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(post_json["studies"].as_array().unwrap().len(), 1);
+    assert_eq!(post_json["studies"][0]["series"][0]["modality"], "MR");
+
+    // 6. Invalid numeric cap and SQL injection attempt return 400 Bad Request
+    let bad_num_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/search?max_ctdi_vol=-1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_num_res.status(), StatusCode::BAD_REQUEST);
+
+    let sqli_res = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/search?manufacturer=foo%27%20OR%201%3D1--")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sqli_res.status(), StatusCode::BAD_REQUEST);
+}

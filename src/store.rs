@@ -683,6 +683,12 @@ pub struct SearchFilters<'a> {
     pub study_date_from: Option<&'a str>,
     pub study_date_to: Option<&'a str>,
     pub tag: Option<&'a str>,
+    pub manufacturer: Option<&'a str>,
+    pub institution: Option<&'a str>,
+    pub protocol: Option<&'a str>,
+    pub kernel: Option<&'a str>,
+    pub max_slice_thickness_mm: Option<f64>,
+    pub max_ctdi_vol: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -699,6 +705,14 @@ pub struct StoreStats {
     pub embedding_provenance: EmbeddingProvenance,
     pub available_body_parts: Vec<String>,
     pub available_tags: Vec<String>,
+    #[serde(default)]
+    pub available_manufacturers: Vec<String>,
+    #[serde(default)]
+    pub available_institutions: Vec<String>,
+    #[serde(default)]
+    pub available_protocols: Vec<String>,
+    #[serde(default)]
+    pub available_kernels: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1681,6 +1695,37 @@ impl DicomLanceStore {
             let safe_tag = validate_cohort_tag(raw_tag)?;
             clauses.push(format!("cohort_tags LIKE '%|{safe_tag}|%'"));
         }
+        for (value, col, field) in [
+            (filters.manufacturer, "manufacturer", "manufacturer"),
+            (filters.institution, "institution_name", "institution"),
+            (filters.protocol, "protocol_name", "protocol"),
+            (filters.kernel, "convolution_kernel", "kernel"),
+        ] {
+            if let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("ALL")) {
+                let safe = validate_sql_literal(raw, field)?.to_uppercase();
+                clauses.push(format!("upper({col}) = '{safe}'"));
+            }
+        }
+        if let Some(max_slice) = filters.max_slice_thickness_mm {
+            if !max_slice.is_finite() || max_slice <= 0.0 {
+                return Err(StoreError::InvalidInput(
+                    "max_slice_thickness_mm must be a positive number".to_string(),
+                ));
+            }
+            clauses.push(format!(
+                "slice_thickness_mm IS NOT NULL AND slice_thickness_mm <= {max_slice}"
+            ));
+        }
+        if let Some(max_ctdi) = filters.max_ctdi_vol {
+            if !max_ctdi.is_finite() || max_ctdi <= 0.0 {
+                return Err(StoreError::InvalidInput(
+                    "max_ctdi_vol must be a positive number".to_string(),
+                ));
+            }
+            clauses.push(format!(
+                "ctdi_vol IS NOT NULL AND ctdi_vol <= {max_ctdi}"
+            ));
+        }
 
         if clauses.is_empty() {
             Ok(None)
@@ -2492,6 +2537,43 @@ impl DicomLanceStore {
             && dataset.schema().field("cohort_tags").is_none()
         {
             return Ok(Vec::new());
+        }
+        let schema = dataset.schema();
+        for (active, col) in [
+            (
+                filters
+                    .manufacturer
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("ALL")),
+                "manufacturer",
+            ),
+            (
+                filters
+                    .institution
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("ALL")),
+                "institution_name",
+            ),
+            (
+                filters
+                    .protocol
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("ALL")),
+                "protocol_name",
+            ),
+            (
+                filters
+                    .kernel
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("ALL")),
+                "convolution_kernel",
+            ),
+            (filters.max_slice_thickness_mm.is_some(), "slice_thickness_mm"),
+            (filters.max_ctdi_vol.is_some(), "ctdi_vol"),
+        ] {
+            if active && schema.field(col).is_none() {
+                return Ok(Vec::new());
+            }
         }
         let limit_clamped = limit.max(1);
         let clean_query = query.map(str::trim).filter(|s| !s.is_empty());
@@ -4109,43 +4191,84 @@ impl DicomLanceStore {
         };
 
         let mut available_body_parts = Vec::new();
-        if let Some(ds) = &series_ds {
-            if ds.count_rows(None).await? > 0 && ds.schema().field("body_part_examined").is_some() {
-                let mut bp_set = BTreeSet::new();
-                let mut scan = ds.scan();
-                scan.project(&["body_part_examined"])?;
-                let mut stream = scan.try_into_stream().await?;
-                while let Some(batch) = stream.try_next().await? {
-                    let col = batch["body_part_examined"].as_string::<i32>();
-                    for i in 0..batch.num_rows() {
-                        let bp = col.value(i).trim().to_uppercase();
-                        if !bp.is_empty() {
-                            bp_set.insert(bp);
-                        }
-                    }
-                }
-                available_body_parts = bp_set.into_iter().collect();
-            }
-        }
-
         let mut available_tags = Vec::new();
+        let mut available_manufacturers = Vec::new();
+        let mut available_institutions = Vec::new();
+        let mut available_protocols = Vec::new();
+        let mut available_kernels = Vec::new();
         if let Some(ds) = &series_ds {
-            if ds.count_rows(None).await? > 0 && ds.schema().field("cohort_tags").is_some() {
-                let mut tag_set = BTreeSet::new();
-                let mut scan = ds.scan();
-                scan.project(&["cohort_tags"])?;
-                let mut stream = scan.try_into_stream().await?;
-                while let Some(batch) = stream.try_next().await? {
-                    let col = batch["cohort_tags"].as_string::<i32>();
-                    for i in 0..batch.num_rows() {
-                        if !col.is_null(i) {
-                            for tag in decode_cohort_tags(Some(col.value(i))) {
-                                tag_set.insert(tag);
+            if ds.count_rows(None).await? > 0 {
+                let schema = ds.schema();
+                let facet_cols: Vec<&str> = [
+                    "body_part_examined",
+                    "cohort_tags",
+                    "manufacturer",
+                    "institution_name",
+                    "protocol_name",
+                    "convolution_kernel",
+                ]
+                .into_iter()
+                .filter(|col| schema.field(col).is_some())
+                .collect();
+                if !facet_cols.is_empty() {
+                    let mut bp_set = BTreeSet::new();
+                    let mut tag_set = BTreeSet::new();
+                    let mut mfr_set = BTreeSet::new();
+                    let mut inst_set = BTreeSet::new();
+                    let mut proto_set = BTreeSet::new();
+                    let mut kernel_set = BTreeSet::new();
+                    let mut scan = ds.scan();
+                    scan.project(&facet_cols)?;
+                    let mut stream = scan.try_into_stream().await?;
+                    while let Some(batch) = stream.try_next().await? {
+                        let rows = batch.num_rows();
+                        if let Some(col) = batch.column_by_name("body_part_examined") {
+                            let arr = col.as_string::<i32>();
+                            for i in 0..rows {
+                                if !arr.is_null(i) {
+                                    let bp = arr.value(i).trim().to_uppercase();
+                                    if !bp.is_empty() {
+                                        bp_set.insert(bp);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(col) = batch.column_by_name("cohort_tags") {
+                            let arr = col.as_string::<i32>();
+                            for i in 0..rows {
+                                if !arr.is_null(i) {
+                                    for tag in decode_cohort_tags(Some(arr.value(i))) {
+                                        tag_set.insert(tag);
+                                    }
+                                }
+                            }
+                        }
+                        for (col_name, target) in [
+                            ("manufacturer", &mut mfr_set),
+                            ("institution_name", &mut inst_set),
+                            ("protocol_name", &mut proto_set),
+                            ("convolution_kernel", &mut kernel_set),
+                        ] {
+                            if let Some(col) = batch.column_by_name(col_name) {
+                                let arr = col.as_string::<i32>();
+                                for i in 0..rows {
+                                    if !arr.is_null(i) {
+                                        let v = arr.value(i).trim();
+                                        if !v.is_empty() {
+                                            target.insert(v.to_string());
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
+                    available_body_parts = bp_set.into_iter().collect();
+                    available_tags = tag_set.into_iter().collect();
+                    available_manufacturers = mfr_set.into_iter().collect();
+                    available_institutions = inst_set.into_iter().collect();
+                    available_protocols = proto_set.into_iter().collect();
+                    available_kernels = kernel_set.into_iter().collect();
                 }
-                available_tags = tag_set.into_iter().collect();
             }
         }
 
@@ -4182,6 +4305,10 @@ impl DicomLanceStore {
             embedding_provenance,
             available_body_parts,
             available_tags,
+            available_manufacturers,
+            available_institutions,
+            available_protocols,
+            available_kernels,
         })
     }
 

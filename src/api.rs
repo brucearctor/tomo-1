@@ -538,6 +538,12 @@ pub struct SearchParams {
     pub study_date_from: Option<String>,
     pub study_date_to: Option<String>,
     pub tag: Option<String>,
+    pub manufacturer: Option<String>,
+    pub institution: Option<String>,
+    pub protocol: Option<String>,
+    pub kernel: Option<String>,
+    pub max_slice_thickness_mm: Option<f64>,
+    pub max_ctdi_vol: Option<f64>,
     pub limit: Option<usize>,
     pub mode: Option<SearchMode>,
 }
@@ -2779,6 +2785,12 @@ async fn search_get(
         study_date_from: params.study_date_from.as_deref(),
         study_date_to: params.study_date_to.as_deref(),
         tag: params.tag.as_deref(),
+        manufacturer: params.manufacturer.as_deref(),
+        institution: params.institution.as_deref(),
+        protocol: params.protocol.as_deref(),
+        kernel: params.kernel.as_deref(),
+        max_slice_thickness_mm: params.max_slice_thickness_mm,
+        max_ctdi_vol: params.max_ctdi_vol,
     };
     let studies = state
         .store
@@ -2804,6 +2816,12 @@ async fn search_post(
         study_date_from: params.study_date_from.as_deref(),
         study_date_to: params.study_date_to.as_deref(),
         tag: params.tag.as_deref(),
+        manufacturer: params.manufacturer.as_deref(),
+        institution: params.institution.as_deref(),
+        protocol: params.protocol.as_deref(),
+        kernel: params.kernel.as_deref(),
+        max_slice_thickness_mm: params.max_slice_thickness_mm,
+        max_ctdi_vol: params.max_ctdi_vol,
     };
     let studies = state
         .store

@@ -26,6 +26,19 @@ export interface SeriesSummary {
   cohort_tags?: string[];
   thumbnail_url: string | null;
   score: number | null;
+  study_time?: string | null;
+  institution_name?: string | null;
+  station_name?: string | null;
+  device_serial_number?: string | null;
+  manufacturer?: string | null;
+  manufacturer_model_name?: string | null;
+  scanner_software_version?: string | null;
+  protocol_name?: string | null;
+  convolution_kernel?: string | null;
+  reconstruction_method?: string | null;
+  slice_thickness_mm?: number | null;
+  ctdi_vol?: number | null;
+  referenced_series_uids?: string[];
 }
 
 export interface StudySummary {
@@ -122,6 +135,12 @@ export interface SearchFacetFilters {
   studyDateTo?: string;
   patientId?: string;
   tag?: string;
+  manufacturer?: string;
+  institution?: string;
+  protocol?: string;
+  kernel?: string;
+  maxSliceThicknessMm?: number | string;
+  maxCtdiVol?: number | string;
 }
 
 export interface UpdateSeriesTagsResponse {
@@ -221,6 +240,10 @@ export interface StoreStats {
   embedding_provenance?: EmbeddingProvenance;
   available_body_parts?: string[];
   available_tags?: string[];
+  available_manufacturers?: string[];
+  available_institutions?: string[];
+  available_protocols?: string[];
+  available_kernels?: string[];
 }
 
 export interface IngestReport {
@@ -591,6 +614,37 @@ export function buildSearchUrl(
   const tag = filters?.tag?.trim().toLowerCase() ?? '';
   if (tag) {
     params.set('tag', tag);
+  }
+  for (const [key, raw] of [
+    ['manufacturer', filters?.manufacturer],
+    ['institution', filters?.institution],
+    ['protocol', filters?.protocol],
+    ['kernel', filters?.kernel],
+  ] as const) {
+    const val = raw?.trim() ?? '';
+    if (val && val.toUpperCase() !== 'ALL') {
+      params.set(key, val);
+    }
+  }
+  const parsePosNumber = (val?: number | string): number | null => {
+    if (typeof val === 'number') {
+      return Number.isFinite(val) && val > 0 ? val : null;
+    }
+    if (typeof val === 'string') {
+      const trimmedNum = val.trim();
+      if (!trimmedNum) return null;
+      const parsed = Number(trimmedNum);
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+    }
+    return null;
+  };
+  const maxSlice = parsePosNumber(filters?.maxSliceThicknessMm);
+  if (maxSlice !== null) {
+    params.set('max_slice_thickness_mm', String(maxSlice));
+  }
+  const maxCtdi = parsePosNumber(filters?.maxCtdiVol);
+  if (maxCtdi !== null) {
+    params.set('max_ctdi_vol', String(maxCtdi));
   }
   const qs = params.toString();
   return qs ? `/api/search?${qs}` : '/api/search';

@@ -173,6 +173,12 @@ export function App() {
   const [studyDateFrom, setStudyDateFrom] = useState('');
   const [studyDateTo, setStudyDateTo] = useState('');
   const [cohortTag, setCohortTag] = useState('');
+  const [manufacturerFilter, setManufacturerFilter] = useState('');
+  const [institutionFilter, setInstitutionFilter] = useState('');
+  const [protocolFilter, setProtocolFilter] = useState('');
+  const [kernelFilter, setKernelFilter] = useState('');
+  const [maxSliceThicknessMm, setMaxSliceThicknessMm] = useState('');
+  const [maxCtdiVol, setMaxCtdiVol] = useState('');
   const [pendingSliceIndex, setPendingSliceIndex] = useState<number | null>(null);
   const [pendingCompareSeriesUid, setPendingCompareSeriesUid] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState('Initializing Lance v2.2 catalog...');
@@ -690,6 +696,12 @@ export function App() {
     studyDateFrom,
     studyDateTo,
     tag: cohortTag,
+    manufacturer: manufacturerFilter,
+    institution: institutionFilter,
+    protocol: protocolFilter,
+    kernel: kernelFilter,
+    maxSliceThicknessMm,
+    maxCtdiVol,
   });
 
   const handleTokenUnlock = async (e: FormEvent<HTMLFormElement>) => {
@@ -780,7 +792,20 @@ export function App() {
 
   const handleSearchModeSelect = async (nextMode: SearchMode) => {
     setSearchMode(nextMode);
-    if (!query.trim() && !bodyPart.trim() && !studyDateFrom.trim() && !studyDateTo.trim()) return;
+    if (
+      !query.trim() &&
+      !bodyPart.trim() &&
+      !studyDateFrom.trim() &&
+      !studyDateTo.trim() &&
+      !manufacturerFilter.trim() &&
+      !institutionFilter.trim() &&
+      !protocolFilter.trim() &&
+      !kernelFilter.trim() &&
+      !maxSliceThicknessMm.trim() &&
+      !maxCtdiVol.trim()
+    ) {
+      return;
+    }
     setBusy(true);
     try {
       await refreshData(query, modality, nextMode, currentFacetFilters());
@@ -2386,7 +2411,7 @@ export function App() {
                 </button>
               </div>
               <details className="facet-disclosure">
-                <summary className="facet-summary">Date &amp; Body Part Filters</summary>
+                <summary className="facet-summary">Acquisition, Date &amp; Body Part Filters</summary>
                 <div className="facet-grid">
                   <div className="field-group">
                     <label htmlFor="facet-body-part" className="search-label">
@@ -2460,12 +2485,146 @@ export function App() {
                       ))}
                     </datalist>
                   </div>
+                  <div className="field-group">
+                    <label htmlFor="facet-manufacturer" className="search-label">
+                      Manufacturer
+                    </label>
+                    <input
+                      id="facet-manufacturer"
+                      name="manufacturer"
+                      type="text"
+                      list="available-manufacturers"
+                      className="text-input"
+                      placeholder="e.g. Siemens Healthineers"
+                      value={manufacturerFilter}
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      onChange={(e) => setManufacturerFilter(e.target.value)}
+                    />
+                    <datalist id="available-manufacturers">
+                      {(stats?.available_manufacturers ?? []).map((m) => (
+                        <option key={m} value={m} />
+                      ))}
+                    </datalist>
+                  </div>
+                  <div className="field-group">
+                    <label htmlFor="facet-institution" className="search-label">
+                      Institution
+                    </label>
+                    <input
+                      id="facet-institution"
+                      name="institution"
+                      type="text"
+                      list="available-institutions"
+                      className="text-input"
+                      placeholder="e.g. Research Hospital"
+                      value={institutionFilter}
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      onChange={(e) => setInstitutionFilter(e.target.value)}
+                    />
+                    <datalist id="available-institutions">
+                      {(stats?.available_institutions ?? []).map((inst) => (
+                        <option key={inst} value={inst} />
+                      ))}
+                    </datalist>
+                  </div>
+                  <div className="field-group">
+                    <label htmlFor="facet-protocol" className="search-label">
+                      Protocol
+                    </label>
+                    <input
+                      id="facet-protocol"
+                      name="protocol"
+                      type="text"
+                      list="available-protocols"
+                      className="text-input"
+                      placeholder="e.g. CHEST_LOWDOSE_CONTRAST"
+                      value={protocolFilter}
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      onChange={(e) => setProtocolFilter(e.target.value)}
+                    />
+                    <datalist id="available-protocols">
+                      {(stats?.available_protocols ?? []).map((proto) => (
+                        <option key={proto} value={proto} />
+                      ))}
+                    </datalist>
+                  </div>
+                  <div className="field-group">
+                    <label htmlFor="facet-kernel" className="search-label">
+                      Recon kernel
+                    </label>
+                    <input
+                      id="facet-kernel"
+                      name="kernel"
+                      type="text"
+                      list="available-kernels"
+                      className="text-input"
+                      placeholder="e.g. Br40f"
+                      value={kernelFilter}
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      onChange={(e) => setKernelFilter(e.target.value)}
+                    />
+                    <datalist id="available-kernels">
+                      {(stats?.available_kernels ?? []).map((k) => (
+                        <option key={k} value={k} />
+                      ))}
+                    </datalist>
+                  </div>
+                  <div className="field-group">
+                    <label htmlFor="facet-max-slice-mm" className="search-label">
+                      Max slice thickness (mm)
+                    </label>
+                    <input
+                      id="facet-max-slice-mm"
+                      name="max_slice_thickness_mm"
+                      type="number"
+                      step="0.1"
+                      min="0.1"
+                      className="text-input"
+                      placeholder="e.g. 2.5"
+                      value={maxSliceThicknessMm}
+                      onChange={(e) => setMaxSliceThicknessMm(e.target.value)}
+                    />
+                  </div>
+                  <div className="field-group">
+                    <label htmlFor="facet-max-ctdi" className="search-label">
+                      Max CTDIvol (mGy)
+                    </label>
+                    <input
+                      id="facet-max-ctdi"
+                      name="max_ctdi_vol"
+                      type="number"
+                      step="0.1"
+                      min="0.1"
+                      className="text-input"
+                      placeholder="e.g. 10.0"
+                      value={maxCtdiVol}
+                      onChange={(e) => setMaxCtdiVol(e.target.value)}
+                    />
+                  </div>
                   <button type="submit" className="btn btn-primary" disabled={busy}>
                     Apply Filters
                   </button>
                 </div>
               </details>
-              {(query || bodyPart || studyDateFrom || studyDateTo || cohortTag) && (
+              {(query ||
+                bodyPart ||
+                studyDateFrom ||
+                studyDateTo ||
+                cohortTag ||
+                manufacturerFilter ||
+                institutionFilter ||
+                protocolFilter ||
+                kernelFilter ||
+                maxSliceThicknessMm ||
+                maxCtdiVol) && (
                 <button
                   type="button"
                   className="btn"
@@ -2475,6 +2634,12 @@ export function App() {
                     setStudyDateFrom('');
                     setStudyDateTo('');
                     setCohortTag('');
+                    setManufacturerFilter('');
+                    setInstitutionFilter('');
+                    setProtocolFilter('');
+                    setKernelFilter('');
+                    setMaxSliceThicknessMm('');
+                    setMaxCtdiVol('');
                     void refreshData('', modality, searchMode, {});
                   }}
                 >
@@ -2665,6 +2830,34 @@ export function App() {
                                 ? `${ser.frame_count} frames · ${ser.rows}×${ser.columns}`
                                 : 'Structured Report'}
                             </span>
+                            {(() => {
+                              const parts: string[] = [];
+                              const scanner = [ser.manufacturer, ser.manufacturer_model_name]
+                                .map((s) => s?.trim())
+                                .filter(Boolean)
+                                .join(' ');
+                              if (scanner) parts.push(scanner);
+                              if (ser.convolution_kernel?.trim()) {
+                                parts.push(ser.convolution_kernel.trim());
+                              }
+                              if (
+                                typeof ser.slice_thickness_mm === 'number' &&
+                                Number.isFinite(ser.slice_thickness_mm) &&
+                                ser.slice_thickness_mm > 0
+                              ) {
+                                parts.push(`${ser.slice_thickness_mm} mm`);
+                              }
+                              if (
+                                typeof ser.ctdi_vol === 'number' &&
+                                Number.isFinite(ser.ctdi_vol) &&
+                                ser.ctdi_vol > 0
+                              ) {
+                                parts.push(`${ser.ctdi_vol} mGy`);
+                              }
+                              return parts.length > 0 ? (
+                                <span className="series-acq-sub">{parts.join(' · ')}</span>
+                              ) : null;
+                            })()}
                             {(ser.cohort_tags?.length ?? 0) > 0 && (
                               <span className="series-tag-row">
                                 {ser.cohort_tags!.map((tag) => (
@@ -4643,6 +4836,22 @@ export function App() {
               <span className="analytics-kpi-label">3D Volumes</span>
               <strong className="analytics-kpi-value">{cohortAnalytics.volumetricSeries}</strong>
             </div>
+            {cohortAnalytics.sliceThicknessSummary && (
+              <div className="analytics-kpi-card">
+                <span className="analytics-kpi-label">Median Slice</span>
+                <strong className="analytics-kpi-value">
+                  {cohortAnalytics.sliceThicknessSummary.median} mm
+                </strong>
+              </div>
+            )}
+            {cohortAnalytics.ctdiVolSummary && (
+              <div className="analytics-kpi-card">
+                <span className="analytics-kpi-label">Median CTDIvol</span>
+                <strong className="analytics-kpi-value">
+                  {cohortAnalytics.ctdiVolSummary.median} mGy
+                </strong>
+              </div>
+            )}
           </div>
 
           {cohortAnalytics.modalities.length === 0 ? (
@@ -4785,6 +4994,216 @@ export function App() {
                   </tbody>
                 </table>
               </div>
+
+              {(cohortAnalytics.manufacturers.length > 0 ||
+                cohortAnalytics.protocols.length > 0) && (
+                <div className="analytics-chart-grid">
+                  {cohortAnalytics.manufacturers.length > 0 && (
+                    <section
+                      className="analytics-chart-card"
+                      aria-label="Scanner Manufacturer Distribution"
+                    >
+                      <h3>Series by Manufacturer</h3>
+                      <svg
+                        className="analytics-svg"
+                        viewBox={`0 0 360 ${Math.max(48, cohortAnalytics.manufacturers.length * 30 + 16)}`}
+                        role="img"
+                        aria-label={`Series by manufacturer: ${cohortAnalytics.manufacturers
+                          .map((m) => `${m.label} ${m.count} series`)
+                          .join(', ')}`}
+                      >
+                        {(() => {
+                          const maxCnt = Math.max(
+                            1,
+                            ...cohortAnalytics.manufacturers.map((m) => m.count),
+                          );
+                          return cohortAnalytics.manufacturers.map((bin, idx) => {
+                            const y = 8 + idx * 30;
+                            const barWidth = Math.max(4, Math.round((bin.count / maxCnt) * 145));
+                            return (
+                              <g key={bin.label}>
+                                <text x={4} y={y + 16} fill="#e2e8f0" fontSize="11">
+                                  {bin.label.slice(0, 18)}
+                                </text>
+                                <rect
+                                  x={135}
+                                  y={y + 4}
+                                  width={barWidth}
+                                  height={18}
+                                  rx={4}
+                                  fill="#a78bfa"
+                                />
+                                <text x={288} y={y + 16} fill="#cbd5e1" fontSize="11">
+                                  {bin.count} ({bin.sharePct}%)
+                                </text>
+                              </g>
+                            );
+                          });
+                        })()}
+                      </svg>
+                      <div className="analytics-pivots" role="group" aria-label="Filter by Manufacturer">
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() => {
+                            setManufacturerFilter('');
+                            void refreshData(query, modality, searchMode, {
+                              ...currentFacetFilters(),
+                              manufacturer: '',
+                            });
+                            analyticsDialogRef.current?.close();
+                          }}
+                        >
+                          All Scanners
+                        </button>
+                        {cohortAnalytics.manufacturers.map((m) => (
+                          <button
+                            key={m.label}
+                            type="button"
+                            className="btn"
+                            onClick={() => {
+                              setManufacturerFilter(m.label);
+                              void refreshData(query, modality, searchMode, {
+                                ...currentFacetFilters(),
+                                manufacturer: m.label,
+                              });
+                              analyticsDialogRef.current?.close();
+                            }}
+                          >
+                            Filter {m.label} ({m.count})
+                          </button>
+                        ))}
+                      </div>
+                    </section>
+                  )}
+
+                  {cohortAnalytics.protocols.length > 0 && (
+                    <section
+                      className="analytics-chart-card"
+                      aria-label="Protocol and Kernel Breakdown"
+                    >
+                      <h3>Top Protocols &amp; Kernels</h3>
+                      <svg
+                        className="analytics-svg"
+                        viewBox={`0 0 360 ${Math.max(48, cohortAnalytics.protocols.length * 30 + 16)}`}
+                        role="img"
+                        aria-label={`Series by protocol: ${cohortAnalytics.protocols
+                          .map((p) => `${p.label} ${p.count}`)
+                          .join(', ')}`}
+                      >
+                        {(() => {
+                          const maxCnt = Math.max(
+                            1,
+                            ...cohortAnalytics.protocols.map((p) => p.count),
+                          );
+                          return cohortAnalytics.protocols.map((bin, idx) => {
+                            const y = 8 + idx * 30;
+                            const barWidth = Math.max(4, Math.round((bin.count / maxCnt) * 145));
+                            return (
+                              <g key={bin.label}>
+                                <text x={4} y={y + 16} fill="#e2e8f0" fontSize="11">
+                                  {bin.label.slice(0, 18)}
+                                </text>
+                                <rect
+                                  x={145}
+                                  y={y + 4}
+                                  width={barWidth}
+                                  height={18}
+                                  rx={4}
+                                  fill="#fbbf24"
+                                />
+                                <text x={298} y={y + 16} fill="#cbd5e1" fontSize="11">
+                                  {bin.count}
+                                </text>
+                              </g>
+                            );
+                          });
+                        })()}
+                      </svg>
+                      <div className="analytics-pivots" role="group" aria-label="Filter by Protocol">
+                        {cohortAnalytics.protocols.map((p) => (
+                          <button
+                            key={p.label}
+                            type="button"
+                            className="btn"
+                            onClick={() => {
+                              setProtocolFilter(p.label);
+                              void refreshData(query, modality, searchMode, {
+                                ...currentFacetFilters(),
+                                protocol: p.label,
+                              });
+                              analyticsDialogRef.current?.close();
+                            }}
+                          >
+                            Filter {p.label} ({p.count})
+                          </button>
+                        ))}
+                      </div>
+                      {(cohortAnalytics.kernels.length > 0 ||
+                        cohortAnalytics.institutions.length > 0) && (
+                        <p className="study-meta">
+                          {cohortAnalytics.kernels.length > 0 && (
+                            <>
+                              Kernels:{' '}
+                              {cohortAnalytics.kernels
+                                .map((k) => `${k.label} (${k.count})`)
+                                .join(' · ')}
+                            </>
+                          )}
+                          {cohortAnalytics.kernels.length > 0 &&
+                            cohortAnalytics.institutions.length > 0 &&
+                            ' | '}
+                          {cohortAnalytics.institutions.length > 0 && (
+                            <>
+                              Institutions:{' '}
+                              {cohortAnalytics.institutions
+                                .map((i) => `${i.label} (${i.count})`)
+                                .join(' · ')}
+                            </>
+                          )}
+                        </p>
+                      )}
+                    </section>
+                  )}
+                </div>
+              )}
+
+              {cohortAnalytics.acquisitionRows.length > 0 && (
+                <div
+                  tabIndex={0}
+                  role="region"
+                  aria-labelledby="analytics-acq-table-caption"
+                  className="sql-table-wrap responsive-table-wrap scroller"
+                >
+                  <table className="sql-table responsive-acq-table">
+                    <caption id="analytics-acq-table-caption">
+                      Acquisition Parameters by Scanner &amp; Protocol
+                    </caption>
+                    <thead>
+                      <tr>
+                        <th scope="col">Manufacturer</th>
+                        <th scope="col">Protocol</th>
+                        <th scope="col">Kernel</th>
+                        <th scope="col">Series</th>
+                        <th scope="col">Slice (mm)</th>
+                        <th scope="col">CTDIvol (mGy)</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {cohortAnalytics.acquisitionRows.map((row) => (
+                        <tr key={row.key}>
+                          <th scope="row">{row.manufacturer}</th>
+                          <td>{row.protocol}</td>
+                          <td>{row.kernel}</td>
+                          <td>{row.seriesCount}</td>
+                          <td>{row.medianSliceMm !== null ? row.medianSliceMm : '—'}</td>
+                          <td>{row.medianCtdiVol !== null ? row.medianCtdiVol : '—'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </>
           )}
 
