@@ -13274,3 +13274,98 @@ async fn test_cli_find_subcommand_study_series_and_redact_phi_end_to_end() {
     let _ = scp_tx.send(true);
     let _ = scp_handle.await;
 }
+
+#[tokio::test]
+async fn test_cli_get_subcommand_series_and_instance_end_to_end() {
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(DicomLanceStore::new(tmp.path().join("get-lance")));
+    seed_phantoms_into_store(&store).await.unwrap();
+
+    let scp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let scp_addr = scp_listener.local_addr().unwrap();
+    let (scp_tx, scp_rx) = tokio::sync::watch::channel(false);
+    let scp_handle = tokio::spawn(dicom_lance::dimse::serve_dimse_scp_with_shutdown(
+        scp_listener,
+        store,
+        DimseConfig {
+            ae_title: "GET_SCP".to_string(),
+            strict_ae_title: true,
+            ..DimseConfig::default()
+        },
+        Arc::new(AppMetrics::new()),
+        scp_rx,
+    ));
+
+    // 1. IMAGE-level C-GET (auto-inferred from study + series + sop UID)
+    let out_img = tmp.path().join("out-img");
+    let img_report = dicom_lance::cli::run_get_retrieve(&dicom_lance::cli::GetOptions {
+        target: scp_addr.to_string(),
+        output_dir: out_img.clone(),
+        calling_ae: "TOMO_GET".to_string(),
+        called_ae: "GET_SCP".to_string(),
+        level: None,
+        study_uid: "1.2.826.0.1.3680043.10.5432.1001".to_string(),
+        series_uid: Some("1.2.826.0.1.3680043.10.5432.1001.1".to_string()),
+        sop_uid: Some("1.2.826.0.1.3680043.10.5432.1001.1.1".to_string()),
+        ca_cert_path: None,
+        client_cert_path: None,
+        client_key_path: None,
+        timeout_secs: 30,
+        json: true,
+    })
+    .await;
+    assert!(img_report.ok, "expected IMAGE C-GET success: {img_report:?}");
+    assert_eq!(img_report.level, "IMAGE");
+    assert_eq!(img_report.dimse_status, Some(0));
+    assert_eq!(img_report.completed, 1);
+    assert_eq!(img_report.failed, 0);
+    assert_eq!(img_report.files_written, 1);
+    assert!(img_report.bytes_written > 0);
+    let img_path = out_img
+        .join("1.2.826.0.1.3680043.10.5432.1001")
+        .join("1.2.826.0.1.3680043.10.5432.1001.1")
+        .join("1.2.826.0.1.3680043.10.5432.1001.1.1.dcm");
+    let img_bytes = std::fs::read(&img_path).expect("retrieved single DICOM file exists");
+    assert_eq!(&img_bytes[128..132], b"DICM");
+    let parsed_img = dicom_object::from_reader(std::io::Cursor::new(&img_bytes)).unwrap();
+    assert_eq!(
+        parsed_img
+            .element(dicom_dictionary_std::tags::SOP_INSTANCE_UID)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .trim(),
+        "1.2.826.0.1.3680043.10.5432.1001.1.1"
+    );
+
+    // 2. SERIES-level C-GET (Brain MR phantom = 48 frames)
+    let out_series = tmp.path().join("out-series");
+    let series_report = dicom_lance::cli::run_get_retrieve(&dicom_lance::cli::GetOptions {
+        target: scp_addr.to_string(),
+        output_dir: out_series,
+        calling_ae: "TOMO_GET".to_string(),
+        called_ae: "GET_SCP".to_string(),
+        level: None,
+        study_uid: "1.2.826.0.1.3680043.10.5432.2001".to_string(),
+        series_uid: Some("1.2.826.0.1.3680043.10.5432.2001.1".to_string()),
+        sop_uid: None,
+        ca_cert_path: None,
+        client_cert_path: None,
+        client_key_path: None,
+        timeout_secs: 30,
+        json: true,
+    })
+    .await;
+    assert!(
+        series_report.ok,
+        "expected SERIES C-GET success: {series_report:?}"
+    );
+    assert_eq!(series_report.level, "SERIES");
+    assert_eq!(series_report.completed, 48);
+    assert_eq!(series_report.failed, 0);
+    assert_eq!(series_report.files_written, 48);
+    assert!(series_report.bytes_written > 0);
+
+    let _ = scp_tx.send(true);
+    let _ = scp_handle.await;
+}

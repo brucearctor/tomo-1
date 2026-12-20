@@ -176,6 +176,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if raw_args.first().map(String::as_str) == Some("find") {
         return run_find_subcommand(&raw_args[1..]).await;
     }
+    if raw_args.first().map(String::as_str) == Some("get") {
+        return run_get_subcommand(&raw_args[1..]).await;
+    }
 
     for flag in &raw_args {
         match flag.as_str() {
@@ -186,7 +189,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             "-h" | "--help" => {
                 println!(
                     "Tomo (dicom-lance) v{} — Open Medical Imaging Lakehouse\n\n\
-                     USAGE:\n  tomo [OPTIONS]          (or dicom-lance [OPTIONS])\n  tomo query [OPTIONS] <SQL>\n  tomo doctor [OPTIONS]\n  tomo echo [OPTIONS] <TARGET>\n  tomo send [OPTIONS] <TARGET> <PATH>...\n  tomo deid [OPTIONS] <PATH>...\n  tomo find [OPTIONS] <TARGET>\n\n\
+                     USAGE:\n  tomo [OPTIONS]          (or dicom-lance [OPTIONS])\n  tomo query [OPTIONS] <SQL>\n  tomo doctor [OPTIONS]\n  tomo echo [OPTIONS] <TARGET>\n  tomo send [OPTIONS] <TARGET> <PATH>...\n  tomo deid [OPTIONS] <PATH>...\n  tomo find [OPTIONS] <TARGET>\n  tomo get [OPTIONS] <TARGET>\n\n\
                      OPTIONS:\n  \
                        --host <ADDR>              HTTP bind address (default: 127.0.0.1)\n  \
                        --port <PORT>              HTTP/DICOMweb port (default: 8090)\n  \
@@ -1920,6 +1923,71 @@ mod tests {
         assert_eq!(full.patient_id.as_deref(), Some("SECRET-MRN"));
         assert_eq!(full.patient_name.as_deref(), Some("DOE^JANE"));
         assert_eq!(full.accession_number.as_deref(), Some("ACC-999"));
+    }
+
+    #[test]
+    fn get_level_inference_and_uid_validation() {
+        assert!(crate::dimse::DEFAULT_C_GET_STORAGE_SOP_CLASSES.len() <= 60);
+        assert_eq!(GetLevel::parse("study").unwrap(), GetLevel::Study);
+        assert_eq!(GetLevel::parse("SERIES").unwrap(), GetLevel::Series);
+        assert_eq!(GetLevel::parse("instance").unwrap(), GetLevel::Image);
+        assert!(GetLevel::parse("patient").is_err());
+
+        let base = |study: &str, series: Option<&str>, sop: Option<&str>, level: Option<GetLevel>| {
+            GetOptions {
+                target: "127.0.0.1:11112".to_string(),
+                output_dir: PathBuf::from("/tmp/out"),
+                calling_ae: "TOMO_GET".to_string(),
+                called_ae: "DICOMLANCE".to_string(),
+                level,
+                study_uid: study.to_string(),
+                series_uid: series.map(str::to_string),
+                sop_uid: sop.map(str::to_string),
+                ca_cert_path: None,
+                client_cert_path: None,
+                client_key_path: None,
+                timeout_secs: 60,
+                json: true,
+            }
+        };
+
+        // Missing study_uid fails
+        assert!(resolve_get_level_and_query(&base("", None, None, None)).is_err());
+
+        // Auto-inference
+        let (lvl_st, q_st) = resolve_get_level_and_query(&base("1.2.3", None, None, None)).unwrap();
+        assert_eq!(lvl_st, GetLevel::Study);
+        assert_eq!(
+            q_st.element(dicom_dictionary_std::tags::QUERY_RETRIEVE_LEVEL)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .trim(),
+            "STUDY"
+        );
+
+        let (lvl_sr, _) =
+            resolve_get_level_and_query(&base("1.2.3", Some("1.2.3.1"), None, None)).unwrap();
+        assert_eq!(lvl_sr, GetLevel::Series);
+
+        let (lvl_im, _) =
+            resolve_get_level_and_query(&base("1.2.3", Some("1.2.3.1"), Some("1.2.3.1.1"), None))
+                .unwrap();
+        assert_eq!(lvl_im, GetLevel::Image);
+
+        // Missing required UIDs for Series / Image fail
+        assert!(resolve_get_level_and_query(&base("1.2.3", None, None, Some(GetLevel::Series)))
+            .is_err());
+        assert!(resolve_get_level_and_query(&base(
+            "1.2.3",
+            Some("1.2.3.1"),
+            None,
+            Some(GetLevel::Image)
+        ))
+        .is_err());
+        assert!(
+            resolve_get_level_and_query(&base("1.2.3", None, Some("1.2.3.1.1"), None)).is_err()
+        );
     }
 }
 
@@ -4570,6 +4638,545 @@ async fn run_find_subcommand(args: &[String]) -> Result<(), Box<dyn std::error::
                 println!("  {primary_uid} | {pid} | {mod_str} | {date_str} | {desc_str}");
             }
         }
+    }
+
+    if report.ok {
+        Ok(())
+    } else {
+        Err(report.detail.into())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum GetLevel {
+    Study,
+    Series,
+    Image,
+}
+
+impl GetLevel {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "study" => Ok(Self::Study),
+            "series" => Ok(Self::Series),
+            "image" | "instance" => Ok(Self::Image),
+            other => Err(format!(
+                "unsupported C-GET level {other:?}; expected study, series, or image"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Study => "STUDY",
+            Self::Series => "SERIES",
+            Self::Image => "IMAGE",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GetOptions {
+    pub target: String,
+    pub output_dir: PathBuf,
+    pub calling_ae: String,
+    pub called_ae: String,
+    pub level: Option<GetLevel>,
+    pub study_uid: String,
+    pub series_uid: Option<String>,
+    pub sop_uid: Option<String>,
+    pub ca_cert_path: Option<PathBuf>,
+    pub client_cert_path: Option<PathBuf>,
+    pub client_key_path: Option<PathBuf>,
+    pub timeout_secs: u64,
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct GetReport {
+    pub ok: bool,
+    pub target: String,
+    pub calling_ae: String,
+    pub called_ae: String,
+    pub level: String,
+    pub tls_enabled: bool,
+    pub output_dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimse_status: Option<u16>,
+    pub completed: u16,
+    pub failed: u16,
+    pub warning: u16,
+    pub files_written: usize,
+    pub bytes_written: u64,
+    pub latency_ms: u64,
+    pub detail: String,
+}
+
+/// Validates UID arguments, infers the Study-Root `C-GET` level, and builds the query dataset.
+pub fn resolve_get_level_and_query(
+    opts: &GetOptions,
+) -> Result<(GetLevel, dicom_object::InMemDicomObject), String> {
+    use dicom_core::VR;
+    use dicom_dictionary_std::tags;
+
+    let study_uid = opts.study_uid.trim();
+    if study_uid.is_empty() {
+        return Err("missing required --study-uid <UID>".to_string());
+    }
+    let series_uid = opts
+        .series_uid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let sop_uid = opts
+        .sop_uid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let level = match opts.level {
+        Some(l) => l,
+        None => {
+            if sop_uid.is_some() {
+                GetLevel::Image
+            } else if series_uid.is_some() {
+                GetLevel::Series
+            } else {
+                GetLevel::Study
+            }
+        }
+    };
+
+    let mut obj = dicom_object::InMemDicomObject::new_empty();
+    put_cfind_key(
+        &mut obj,
+        tags::QUERY_RETRIEVE_LEVEL,
+        VR::CS,
+        Some(level.as_str()),
+    );
+    put_cfind_key(&mut obj, tags::STUDY_INSTANCE_UID, VR::UI, Some(study_uid));
+
+    match level {
+        GetLevel::Study => {}
+        GetLevel::Series => {
+            let sr = series_uid
+                .ok_or_else(|| "SERIES-level C-GET requires --series-uid <UID>".to_string())?;
+            put_cfind_key(&mut obj, tags::SERIES_INSTANCE_UID, VR::UI, Some(sr));
+        }
+        GetLevel::Image => {
+            let sr = series_uid
+                .ok_or_else(|| "IMAGE-level C-GET requires --series-uid <UID>".to_string())?;
+            let sop =
+                sop_uid.ok_or_else(|| "IMAGE-level C-GET requires --sop-uid <UID>".to_string())?;
+            put_cfind_key(&mut obj, tags::SERIES_INSTANCE_UID, VR::UI, Some(sr));
+            put_cfind_key(&mut obj, tags::SOP_INSTANCE_UID, VR::UI, Some(sop));
+        }
+    }
+
+    Ok((level, obj))
+}
+
+/// Executes a pure-Rust DICOM `C-GET` retrieve over TCP, TLS, or mTLS into a PHI-free UID directory tree.
+pub async fn run_get_retrieve(opts: &GetOptions) -> GetReport {
+    let started = std::time::Instant::now();
+    let tls_hint = opts.target.to_ascii_lowercase().starts_with("tls://");
+    let make_err = |calling_ae: String,
+                    called_ae: String,
+                    level_str: String,
+                    tls_enabled: bool,
+                    detail: String| GetReport {
+        ok: false,
+        target: opts.target.trim().to_string(),
+        calling_ae,
+        called_ae,
+        level: level_str,
+        tls_enabled,
+        output_dir: opts.output_dir.display().to_string(),
+        dimse_status: None,
+        completed: 0,
+        failed: 0,
+        warning: 0,
+        files_written: 0,
+        bytes_written: 0,
+        latency_ms: started.elapsed().as_millis() as u64,
+        detail,
+    };
+
+    let calling_ae = match validate_ae_title(&opts.calling_ae) {
+        Ok(ae) => ae,
+        Err(err) => {
+            return make_err(
+                opts.calling_ae.clone(),
+                opts.called_ae.clone(),
+                opts.level.map(GetLevel::as_str).unwrap_or("STUDY").to_string(),
+                tls_hint,
+                format!("invalid calling AE title: {err}"),
+            );
+        }
+    };
+    let called_ae = match validate_ae_title(&opts.called_ae) {
+        Ok(ae) => ae,
+        Err(err) => {
+            return make_err(
+                calling_ae,
+                opts.called_ae.clone(),
+                opts.level.map(GetLevel::as_str).unwrap_or("STUDY").to_string(),
+                tls_hint,
+                format!("invalid called AE title: {err}"),
+            );
+        }
+    };
+    let parsed = match crate::dimse::parse_move_destination_uri(&opts.target) {
+        Ok(p) => p,
+        Err(err) => {
+            return make_err(
+                calling_ae,
+                called_ae,
+                opts.level.map(GetLevel::as_str).unwrap_or("STUDY").to_string(),
+                tls_hint,
+                format!("invalid DIMSE target: {err}"),
+            );
+        }
+    };
+    let outbound_tls = match (
+        opts.ca_cert_path.clone(),
+        opts.client_cert_path.clone(),
+        opts.client_key_path.clone(),
+    ) {
+        (Some(ca_cert_path), client_cert_path, client_key_path) => Some(DimseOutboundTlsConfig {
+            ca_cert_path,
+            client_cert_path,
+            client_key_path,
+        }),
+        (None, Some(_), _) | (None, _, Some(_)) => {
+            return make_err(
+                calling_ae,
+                called_ae,
+                opts.level.map(GetLevel::as_str).unwrap_or("STUDY").to_string(),
+                parsed.use_tls,
+                "--client-cert and --client-key require --ca-cert".to_string(),
+            );
+        }
+        (None, None, None) => None,
+    };
+
+    let (level, query) = match resolve_get_level_and_query(opts) {
+        Ok(pair) => pair,
+        Err(err) => {
+            return make_err(
+                calling_ae,
+                called_ae,
+                opts.level.map(GetLevel::as_str).unwrap_or("STUDY").to_string(),
+                parsed.use_tls,
+                err,
+            );
+        }
+    };
+
+    let timeout = std::time::Duration::from_secs(opts.timeout_secs.clamp(1, 600));
+    let get_res = match tokio::time::timeout(
+        timeout,
+        crate::dimse::send_c_get_to_destination(
+            &opts.target,
+            &calling_ae,
+            &called_ae,
+            crate::dimse::STUDY_ROOT_QR_GET_UID,
+            &query,
+            crate::dimse::DEFAULT_C_GET_STORAGE_SOP_CLASSES,
+            crate::dimse::DEFAULT_C_GET_TRANSFER_SYNTAXES,
+            outbound_tls.as_ref(),
+        ),
+    )
+    .await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(err)) => {
+            return make_err(
+                calling_ae,
+                called_ae,
+                level.as_str().to_string(),
+                parsed.use_tls,
+                format!("C-GET failed: {err}"),
+            );
+        }
+        Err(_) => {
+            return make_err(
+                calling_ae,
+                called_ae,
+                level.as_str().to_string(),
+                parsed.use_tls,
+                format!("C-GET timed out after {}s", timeout.as_secs()),
+            );
+        }
+    };
+
+    let mut files_written = 0usize;
+    let mut bytes_written = 0u64;
+    let mut write_errors = 0usize;
+    let mut first_write_err: Option<String> = None;
+
+    for (idx, part10_bytes) in get_res.instances.iter().enumerate() {
+        let (study_raw, series_raw, sop_raw) =
+            match dicom_object::from_reader(std::io::Cursor::new(part10_bytes)) {
+                Ok(obj) => (
+                    obj.element(dicom_dictionary_std::tags::STUDY_INSTANCE_UID)
+                        .ok()
+                        .and_then(|e| e.to_str().ok())
+                        .map(|s| s.into_owned())
+                        .unwrap_or_else(|| opts.study_uid.clone()),
+                    obj.element(dicom_dictionary_std::tags::SERIES_INSTANCE_UID)
+                        .ok()
+                        .and_then(|e| e.to_str().ok())
+                        .map(|s| s.into_owned())
+                        .or_else(|| opts.series_uid.clone())
+                        .unwrap_or_else(|| "unknown_series".to_string()),
+                    obj.element(dicom_dictionary_std::tags::SOP_INSTANCE_UID)
+                        .ok()
+                        .and_then(|e| e.to_str().ok())
+                        .map(|s| s.into_owned())
+                        .unwrap_or_else(|| format!("instance_{idx:06}")),
+                ),
+                Err(_) => (
+                    opts.study_uid.clone(),
+                    opts.series_uid
+                        .clone()
+                        .unwrap_or_else(|| "unknown_series".to_string()),
+                    format!("instance_{idx:06}"),
+                ),
+            };
+
+        let study_seg = sanitize_uid_path_component(&study_raw, "unknown_study");
+        let series_seg = sanitize_uid_path_component(&series_raw, "unknown_series");
+        let fallback_sop = format!("instance_{idx:06}");
+        let sop_seg = sanitize_uid_path_component(&sop_raw, &fallback_sop);
+
+        let dest_dir = opts.output_dir.join(study_seg).join(series_seg);
+        if let Err(e) = std::fs::create_dir_all(&dest_dir) {
+            write_errors += 1;
+            if first_write_err.is_none() {
+                first_write_err = Some(format!("failed creating output directory: {e}"));
+            }
+            continue;
+        }
+        let dest_file = dest_dir.join(format!("{sop_seg}.dcm"));
+        if let Err(e) = std::fs::write(&dest_file, part10_bytes) {
+            write_errors += 1;
+            if first_write_err.is_none() {
+                first_write_err = Some(format!("failed writing retrieved file #{}: {e}", idx + 1));
+            }
+            continue;
+        }
+        files_written += 1;
+        bytes_written = bytes_written.saturating_add(part10_bytes.len() as u64);
+    }
+
+    let ok = get_res.final_status == crate::dimse::DIMSE_STATUS_SUCCESS
+        && get_res.failed == 0
+        && write_errors == 0;
+    let detail = if ok {
+        format!(
+            "C-GET success ({files_written} file(s), {bytes_written} bytes, status 0x{:04X})",
+            get_res.final_status
+        )
+    } else if let Some(err) = first_write_err {
+        err
+    } else {
+        format!(
+            "C-GET finished with status 0x{:04X} (completed={}, failed={}, warning={})",
+            get_res.final_status, get_res.completed, get_res.failed, get_res.warning
+        )
+    };
+
+    GetReport {
+        ok,
+        target: opts.target.trim().to_string(),
+        calling_ae,
+        called_ae,
+        level: level.as_str().to_string(),
+        tls_enabled: parsed.use_tls,
+        output_dir: opts.output_dir.display().to_string(),
+        dimse_status: Some(get_res.final_status),
+        completed: get_res.completed,
+        failed: get_res.failed,
+        warning: get_res.warning,
+        files_written,
+        bytes_written,
+        latency_ms: started.elapsed().as_millis() as u64,
+        detail,
+    }
+}
+
+fn print_get_usage() {
+    println!(
+        "Tomo (dicom-lance) v{} — Pure-Rust DICOM C-GET Retrieve Utility\n\n\
+         USAGE:\n  tomo get [OPTIONS] <TARGET>\n\n\
+         ARGS:\n  \
+           <TARGET>                   host:port or tls://host:port[?sni=hostname]\n\n\
+         OPTIONS:\n  \
+           -o, --output <DIR>         Output directory for retrieved DICOM Part-10 files (required)\n  \
+           --study-uid <UID>          StudyInstanceUID to retrieve (required)\n  \
+           --series-uid <UID>         Optional SeriesInstanceUID (implies SERIES level)\n  \
+           --sop-uid <UID>            Optional SOPInstanceUID (implies IMAGE level)\n  \
+           --level <LEVEL>            Optional explicit level: study | series | image\n  \
+           --calling-ae <AE>          Local calling AE title (default: TOMO_GET)\n  \
+           --called-ae <AE>           Remote called AE title (default: DICOMLANCE)\n  \
+           --ca-cert <PATH>           PEM CA bundle for DIMSE TLS / mTLS\n  \
+           --client-cert <PATH>       PEM client certificate for mTLS\n  \
+           --client-key <PATH>        PEM client private key for mTLS\n  \
+           --timeout-secs <SECS>      Retrieve timeout in seconds, 1..=600 (default: 60)\n  \
+           --json                     Emit structured JSON report\n  \
+           -h, --help                 Print help and exit",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+async fn run_get_subcommand(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut target: Option<String> = None;
+    let mut output_dir: Option<PathBuf> = None;
+    let mut study_uid: Option<String> = None;
+    let mut opts = GetOptions {
+        target: String::new(),
+        output_dir: PathBuf::new(),
+        calling_ae: "TOMO_GET".to_string(),
+        called_ae: "DICOMLANCE".to_string(),
+        level: None,
+        study_uid: String::new(),
+        series_uid: None,
+        sop_uid: None,
+        ca_cert_path: None,
+        client_cert_path: None,
+        client_key_path: None,
+        timeout_secs: 60,
+        json: false,
+    };
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_get_usage();
+                return Ok(());
+            }
+            "-o" | "--output" => {
+                i += 1;
+                output_dir = Some(PathBuf::from(
+                    args.get(i).ok_or("missing value after -o / --output")?,
+                ));
+            }
+            "--study-uid" => {
+                i += 1;
+                study_uid = Some(
+                    args.get(i)
+                        .ok_or("missing value after --study-uid")?
+                        .clone(),
+                );
+            }
+            "--series-uid" => {
+                i += 1;
+                opts.series_uid = Some(
+                    args.get(i)
+                        .ok_or("missing value after --series-uid")?
+                        .clone(),
+                );
+            }
+            "--sop-uid" => {
+                i += 1;
+                opts.sop_uid = Some(args.get(i).ok_or("missing value after --sop-uid")?.clone());
+            }
+            "--level" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value after --level")?;
+                opts.level = Some(GetLevel::parse(raw)?);
+            }
+            "--calling-ae" => {
+                i += 1;
+                opts.calling_ae = args
+                    .get(i)
+                    .ok_or("missing value after --calling-ae")?
+                    .clone();
+            }
+            "--called-ae" => {
+                i += 1;
+                opts.called_ae = args
+                    .get(i)
+                    .ok_or("missing value after --called-ae")?
+                    .clone();
+            }
+            "--ca-cert" => {
+                i += 1;
+                opts.ca_cert_path = Some(PathBuf::from(
+                    args.get(i).ok_or("missing value after --ca-cert")?,
+                ));
+            }
+            "--client-cert" => {
+                i += 1;
+                opts.client_cert_path = Some(PathBuf::from(
+                    args.get(i).ok_or("missing value after --client-cert")?,
+                ));
+            }
+            "--client-key" => {
+                i += 1;
+                opts.client_key_path = Some(PathBuf::from(
+                    args.get(i).ok_or("missing value after --client-key")?,
+                ));
+            }
+            "--timeout-secs" => {
+                i += 1;
+                opts.timeout_secs = args
+                    .get(i)
+                    .ok_or("missing value after --timeout-secs")?
+                    .parse()?;
+            }
+            "--json" => {
+                opts.json = true;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown get option: {other}").into());
+            }
+            positional => {
+                if target.is_some() {
+                    return Err(
+                        format!("unexpected extra positional argument: {positional}").into(),
+                    );
+                }
+                target = Some(positional.to_string());
+            }
+        }
+        i += 1;
+    }
+
+    let Some(t) = target else {
+        print_get_usage();
+        return Err("missing <TARGET> (host:port or tls://host:port[?sni=host])".into());
+    };
+    let Some(out) = output_dir else {
+        print_get_usage();
+        return Err("missing required -o / --output <DIR>".into());
+    };
+    let Some(suid) = study_uid else {
+        print_get_usage();
+        return Err("missing required --study-uid <UID>".into());
+    };
+    opts.target = t;
+    opts.output_dir = out;
+    opts.study_uid = suid;
+
+    let report = run_get_retrieve(&opts).await;
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "C-GET [{}] {} -> {} ({}): {} files ({} bytes) [{}ms]: {}",
+            report.level,
+            report.calling_ae,
+            report.called_ae,
+            report.target,
+            report.files_written,
+            report.bytes_written,
+            report.latency_ms,
+            report.detail
+        );
     }
 
     if report.ok {

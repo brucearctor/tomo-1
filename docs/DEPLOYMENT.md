@@ -175,7 +175,7 @@ docker build -t dicom-lance:0.21.0 .
 
 The container image provides both `/usr/local/bin/dicom-lance` and `/usr/local/bin/tomo` (symlinked aliases), so either CLI name works seamlessly.
 
-### Offline Diagnostics, De-Identification & DICOM Transfer CLI (`tomo doctor`, `tomo deid`, `tomo echo`, `tomo find`, `tomo send`)
+### Offline Diagnostics, De-Identification & DICOM Transfer CLI (`tomo doctor`, `tomo deid`, `tomo echo`, `tomo find`, `tomo get`, `tomo send`)
 
 ```bash
 # Strictly read-only inspection of Lance v2.2 datasets, SHA-256 audit hash-chain, spool WAL, and runtime JSON stores
@@ -192,6 +192,10 @@ tomo echo tls://pacs.example.org:2762 --called-ae PACS_ARCHIVE --ca-cert ca.crt 
 # Pure-Rust DICOM C-FIND query (PATIENT, STUDY, SERIES, IMAGE over TCP/TLS/mTLS with optional --redact-phi)
 tomo find 127.0.0.1:11112 --called-ae DICOMLANCE --level study --modality CT --redact-phi --json
 tomo find tls://pacs.example.org:2762 --called-ae PACS_ARCHIVE --level series --study-uid 1.2.3 --ca-cert ca.crt --json
+
+# Pure-Rust DICOM C-GET retrieve (STUDY, SERIES, IMAGE over TCP/TLS/mTLS into PHI-free UID tree)
+tomo get 127.0.0.1:11112 --called-ae DICOMLANCE --study-uid 1.2.3 --output ./retrieved --json
+tomo get tls://pacs.example.org:2762 --called-ae PACS_ARCHIVE --study-uid 1.2.3 --series-uid 1.2.3.1 --ca-cert ca.crt --output ./retrieved --json
 
 # Push DICOM Part-10 files or recursive directories over DIMSE C-STORE (TCP/TLS/mTLS) or DICOMweb STOW-RS
 tomo send 127.0.0.1:11112 ./study-dir --calling-ae TOMO_SEND --called-ae DICOMLANCE --batch-size 64 --json

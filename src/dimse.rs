@@ -4310,18 +4310,65 @@ pub struct CGetResult {
     pub instances: Vec<Vec<u8>>,
 }
 
-/// Retrieves matching DICOM objects via DIMSE `C-GET` with PS3.8 `0x54` SCP/SCU role selection, returning Part-10 bytes.
-pub async fn send_c_get(
-    addr: SocketAddr,
+/// Standard clinical and AI storage SOP Class UIDs proposed by `tomo get` during `C-GET`.
+pub const DEFAULT_C_GET_STORAGE_SOP_CLASSES: &[&str] = &[
+    "1.2.840.10008.5.1.4.1.1.2",     // CT Image Storage
+    "1.2.840.10008.5.1.4.1.1.2.1",   // Enhanced CT Image Storage
+    "1.2.840.10008.5.1.4.1.1.4",     // MR Image Storage
+    "1.2.840.10008.5.1.4.1.1.4.1",   // Enhanced MR Image Storage
+    "1.2.840.10008.5.1.4.1.1.1",     // Computed Radiography Image Storage
+    "1.2.840.10008.5.1.4.1.1.1.1",   // Digital X-Ray Image Storage - For Presentation
+    "1.2.840.10008.5.1.4.1.1.1.1.1", // Digital X-Ray Image Storage - For Processing
+    "1.2.840.10008.5.1.4.1.1.1.2",   // Digital Mammography X-Ray - For Presentation
+    "1.2.840.10008.5.1.4.1.1.1.2.1", // Digital Mammography X-Ray - For Processing
+    "1.2.840.10008.5.1.4.1.1.6.1",   // Ultrasound Image Storage
+    "1.2.840.10008.5.1.4.1.1.3.1",   // Ultrasound Multi-Frame Image Storage
+    "1.2.840.10008.5.1.4.1.1.7",     // Secondary Capture Image Storage
+    "1.2.840.10008.5.1.4.1.1.7.4",   // Multi-Frame True Color Secondary Capture
+    "1.2.840.10008.5.1.4.1.1.12.1",  // X-Ray Angiographic Image Storage
+    "1.2.840.10008.5.1.4.1.1.12.2",  // X-Ray Radiofluoroscopic Image Storage
+    "1.2.840.10008.5.1.4.1.1.13.1.3", // Breast Tomosynthesis Image Storage
+    "1.2.840.10008.5.1.4.1.1.20",    // Nuclear Medicine Image Storage
+    "1.2.840.10008.5.1.4.1.1.128",   // Positron Emission Tomography Image Storage
+    "1.2.840.10008.5.1.4.1.1.66.4",  // Segmentation Storage
+    "1.2.840.10008.5.1.4.1.1.11.1",  // Grayscale Softcopy Presentation State Storage
+    "1.2.840.10008.5.1.4.1.1.88.11", // Basic Text SR Storage
+    "1.2.840.10008.5.1.4.1.1.88.22", // Enhanced SR Storage
+    "1.2.840.10008.5.1.4.1.1.88.33", // Comprehensive SR Storage
+    "1.2.840.10008.5.1.4.1.1.88.34", // Comprehensive 3D SR Storage
+    "1.2.840.10008.5.1.4.1.1.481.3", // RT Structure Set Storage
+    "1.2.840.10008.5.1.4.1.1.481.2", // RT Dose Storage
+    "1.2.840.10008.5.1.4.1.1.481.5", // RT Plan Storage
+    "1.2.840.10008.5.1.4.1.1.77.1.6", // VL Whole Slide Microscopy Image Storage
+];
+
+/// Transfer syntaxes proposed per storage SOP class during `tomo get` (`C-GET`).
+pub const DEFAULT_C_GET_TRANSFER_SYNTAXES: &[&str] = &[
+    "1.2.840.10008.1.2.1",   // Explicit VR Little Endian
+    "1.2.840.10008.1.2",     // Implicit VR Little Endian
+    "1.2.840.10008.1.2.4.90", // JPEG 2000 Lossless Only
+    "1.2.840.10008.1.2.4.91", // JPEG 2000
+    "1.2.840.10008.1.2.4.70", // JPEG Lossless SV1
+    "1.2.840.10008.1.2.4.50", // JPEG Baseline
+    "1.2.840.10008.1.2.5",    // RLE Lossless
+    "1.2.840.10008.1.2.4.201", // HTJ2K Lossless
+    "1.2.840.10008.1.2.4.202", // HTJ2K RPCL
+    "1.2.840.10008.1.2.4.203", // HTJ2K Lossy
+];
+
+fn build_c_get_associate_rq(
     calling_ae: &str,
     called_ae: &str,
     sop_class_uid: &str,
-    query: &InMemDicomObject,
     storage_sop_classes: &[&str],
-    storage_transfer_syntax: &str,
-) -> Result<CGetResult, DimseError> {
+    storage_transfer_syntaxes: &[&str],
+) -> Result<AssociateRq, DimseError> {
     let calling = validate_ae_title(calling_ae)?;
     let called = validate_ae_title(called_ae)?;
+    let ts_list: Vec<String> = storage_transfer_syntaxes
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
 
     let mut proposed = vec![ProposedContext {
         id: 1,
@@ -4341,7 +4388,7 @@ pub async fn send_c_get(
         proposed.push(ProposedContext {
             id,
             abstract_syntax: st_uid.to_string(),
-            transfer_syntaxes: vec![storage_transfer_syntax.to_string()],
+            transfer_syntaxes: ts_list.clone(),
         });
         role_selections.push(RoleSelection {
             sop_class_uid: st_uid.to_string(),
@@ -4350,7 +4397,7 @@ pub async fn send_c_get(
         });
     }
 
-    let rq = AssociateRq {
+    Ok(AssociateRq {
         protocol_version: 1,
         called_ae: called,
         calling_ae: calling,
@@ -4360,8 +4407,15 @@ pub async fn send_c_get(
         impl_class_uid: Some(IMPL_CLASS_UID.to_string()),
         impl_version_name: Some(IMPL_VERSION_NAME.to_string()),
         role_selections,
-    };
-    let (mut stream, ac) = scu_open_association(addr, &rq).await?;
+    })
+}
+
+async fn send_c_get_on_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    ac: &AssociateAc,
+    sop_class_uid: &str,
+    query: &InMemDicomObject,
+) -> Result<CGetResult, DimseError> {
     let mut accepted_ts: HashMap<u8, String> = HashMap::new();
     for pc in &ac.presentation_contexts {
         if pc.result == 0 {
@@ -4482,6 +4536,57 @@ pub async fn send_c_get(
     let _ = read_pdu(&mut stream, 1024).await?;
     result.instances = instances;
     Ok(result)
+}
+
+/// Retrieves matching DICOM objects via DIMSE `C-GET` with PS3.8 `0x54` SCP/SCU role selection, returning Part-10 bytes.
+pub async fn send_c_get(
+    addr: SocketAddr,
+    calling_ae: &str,
+    called_ae: &str,
+    sop_class_uid: &str,
+    query: &InMemDicomObject,
+    storage_sop_classes: &[&str],
+    storage_transfer_syntax: &str,
+) -> Result<CGetResult, DimseError> {
+    let rq = build_c_get_associate_rq(
+        calling_ae,
+        called_ae,
+        sop_class_uid,
+        storage_sop_classes,
+        &[storage_transfer_syntax],
+    )?;
+    let (stream, ac) = scu_open_association(addr, &rq).await?;
+    send_c_get_on_stream(stream, &ac, sop_class_uid, query).await
+}
+
+/// Retrieves matching DICOM objects via DIMSE `C-GET` from a destination spec (`host:port` or `tls://host:port[?sni=host]`).
+#[allow(clippy::too_many_arguments)]
+pub async fn send_c_get_to_destination(
+    dest_spec: &str,
+    calling_ae: &str,
+    called_ae: &str,
+    sop_class_uid: &str,
+    query: &InMemDicomObject,
+    storage_sop_classes: &[&str],
+    storage_transfer_syntaxes: &[&str],
+    outbound_tls: Option<&DimseOutboundTlsConfig>,
+) -> Result<CGetResult, DimseError> {
+    let (addr, target) = resolve_destination_target_addr(dest_spec, called_ae).await?;
+    let rq = build_c_get_associate_rq(
+        calling_ae,
+        called_ae,
+        sop_class_uid,
+        storage_sop_classes,
+        storage_transfer_syntaxes,
+    )?;
+    if !target.use_tls {
+        let (stream, ac) = scu_open_association(addr, &rq).await?;
+        send_c_get_on_stream(stream, &ac, sop_class_uid, query).await
+    } else {
+        let client_cfg = build_outbound_client_tls(&target, called_ae, outbound_tls)?;
+        let (stream, ac) = scu_open_association_tls(addr, &client_cfg, &rq).await?;
+        send_c_get_on_stream(stream, &ac, sop_class_uid, query).await
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
