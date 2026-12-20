@@ -4,6 +4,18 @@ All notable changes to **Tomo (`dicom-lance`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.23.0] - 2026-12-20
+
+### Added
+- **Offline DICOM Header Inspector (`tomo dump`) & Offline Lance v2.2 Batch Ingestor (`tomo ingest`) (`src/cli.rs`, `tests/integration_test.rs`, `.github/workflows/ci.yml`, `README.md`, `docs/DEPLOYMENT.md`)**:
+  - Added pure-Rust recursive Part-10 tag/VR/value inspection (with PHI redaction, `--json`, and private-tag/pixel-data omission) and direct offline Lance v2.2 batch ingestion (`--deid-profile`, `--salt`, `--tags`, `--dry-run`, `--json`) without a running server.
+- **Offline Lakehouse & NIfTI-1 Exporter (`tomo export`) (`src/cli.rs`, `tests/integration_test.rs`, `.github/workflows/ci.yml`, `README.md`, `docs/DEPLOYMENT.md`)**:
+  - Added direct offline cohort export to Apache Parquet, Arrow IPC, CSV, and NDJSON plus 3D NIfTI-1 (`.nii` / `.nii.gz`) volumetric series export directly from local or object-store Lance v2.2 datasets.
+
+### Fixed
+- **Workstation SSE Status-Banner Race Condition (`web/src/statusMessage.ts`, `web/src/App.tsx`, `web/src/__tests__/statusMessage.test.ts`)**:
+  - Preserved explicit user action status banners (e.g. bulk tagging, AI inference, Secondary Capture, prior prefetch, deletion) across debounced background SSE catalog refreshes while still updating generic catalog counts.
+
 ## [0.22.0] - 2026-12-20
 
 ### Added
