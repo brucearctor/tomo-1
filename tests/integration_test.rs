@@ -13369,3 +13369,108 @@ async fn test_cli_get_subcommand_series_and_instance_end_to_end() {
     let _ = scp_tx.send(true);
     let _ = scp_handle.await;
 }
+
+#[tokio::test]
+async fn test_cli_dump_and_ingest_subcommands_end_to_end() {
+    let tmp = TempDir::new().unwrap();
+    let phantoms = generate_phantom_dicom_files(&tmp.path().join("raw")).unwrap();
+    assert!(phantoms.len() >= 4);
+
+    let incoming = tmp.path().join("incoming/study-1");
+    std::fs::create_dir_all(&incoming).unwrap();
+    for (idx, src) in phantoms.iter().take(4).enumerate() {
+        std::fs::copy(src, incoming.join(format!("slice-{idx}.dcm"))).unwrap();
+    }
+
+    // 1. tomo dump (unredacted + redacted)
+    let first_slice = incoming.join("slice-0.dcm");
+    let raw_dump = dicom_lance::cli::run_dump_file(&dicom_lance::cli::DumpOptions {
+        path: first_slice.clone(),
+        filter_tags: Vec::new(),
+        redact_phi: false,
+        max_depth: 6,
+        json: true,
+    });
+    assert!(raw_dump.ok, "expected dump success: {raw_dump:?}");
+    assert!(!raw_dump.meta.as_ref().unwrap().transfer_syntax_uid.is_empty());
+    assert!(raw_dump.elements.iter().any(|e| e.keyword == "Modality"));
+
+    let redacted_dump = dicom_lance::cli::run_dump_file(&dicom_lance::cli::DumpOptions {
+        path: first_slice,
+        filter_tags: Vec::new(),
+        redact_phi: true,
+        max_depth: 6,
+        json: true,
+    });
+    assert!(redacted_dump.ok);
+    assert!(redacted_dump.phi_redacted);
+    assert_eq!(
+        redacted_dump
+            .elements
+            .iter()
+            .find(|e| e.keyword == "PatientName")
+            .unwrap()
+            .value,
+        "[REDACTED]"
+    );
+
+    // 2. tomo ingest (offline multi-batch with PS3.15 de-identification)
+    let lake_dir = tmp.path().join("lakehouse");
+    let ingest_report = dicom_lance::cli::run_ingest_offline(&dicom_lance::cli::IngestCliOptions {
+        paths: vec![incoming],
+        dataset_uri: lake_dir.display().to_string(),
+        warehouse_uri: None,
+        tenant_slug: None,
+        register_lance_namespace: false,
+        deidentify: true,
+        deid_profile: dicom_lance::deid::DeidProfile::RetainLongitudinalDates,
+        deid_policy_path: None,
+        deid_salt: Some("ingest-secret-v23".to_string()),
+        deid_uid_root: None,
+        allow_default_salt: false,
+        batch_size: 2,
+        json: true,
+    })
+    .await;
+    assert!(
+        ingest_report.ok,
+        "expected offline ingest success: {ingest_report:?}"
+    );
+    assert_eq!(ingest_report.files_discovered, 4);
+    assert_eq!(ingest_report.batches, 2);
+    assert_eq!(ingest_report.frames_ingested, 4);
+    assert!(ingest_report.deidentified);
+    assert!(ingest_report.series_version.is_some());
+    assert!(ingest_report.frames_version.is_some());
+    let serialized = serde_json::to_string(&ingest_report).unwrap();
+    assert!(!serialized.contains("ingest-secret-v23"));
+
+    // 3. Cross-check with tomo doctor and verify de-identified rows inside Lance v2.2
+    let doctor = dicom_lance::cli::build_doctor_report(&dicom_lance::cli::DoctorOptions {
+        dataset_uri: lake_dir.display().to_string(),
+        audit_log_path: None,
+        spool_dir: None,
+        worklist_path: None,
+        json: true,
+    })
+    .await;
+    assert!(doctor.ok, "expected doctor ok after ingest: {doctor:?}");
+    assert_eq!(doctor.lance.frames_rows, 4);
+    assert!(doctor.lance.series_rows >= 1);
+
+    let store = DicomLanceStore::new(&lake_dir);
+    let series_rows = store.query_series_rows(None, None, None).await.unwrap();
+    assert!(!series_rows.is_empty());
+    for row in &series_rows {
+        assert!(
+            row.patient_name.starts_with("ANON^"),
+            "expected de-identified PatientName, got {}",
+            row.patient_name
+        );
+        assert!(
+            row.study_instance_uid.starts_with("2.25."),
+            "expected remapped StudyInstanceUID, got {}",
+            row.study_instance_uid
+        );
+    }
+}
