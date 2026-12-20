@@ -4,6 +4,16 @@ All notable changes to **Tomo (`dicom-lance`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.20.0] - 2026-12-19
+
+### Added
+- **Acquisition Metadata Search Facets, Header Inspector & Cohort Analytics (`src/store.rs`, `src/api.rs`, `src/phantom.rs`, `src/openapi.rs`, `web/src/api/client.ts`, `web/src/cornerstone/DicomWorkspace.tsx`, `web/src/cornerstone/cohortCharts.ts`, `web/src/App.tsx`, `web/src/styles.css`, `tests/integration_test.rs`, `web/e2e/viewer.spec.ts`)**:
+  - Exposed `manufacturer`, `institution`, `protocol`, `kernel`, `slice_thickness_max_mm`, and `ctdi_vol_max` query/JSON facets on `/api/search` (`GET`/`POST`), surfaced all 12 promoted `v0.18` acquisition fields on `SeriesSummary` and phantom seeds, added the Workstation **Acquisition** metadata grid in the Header inspector, and added **Manufacturer & Protocol** + **Acquisition QC** breakdowns to the **Cohort Analytics** modal.
+- **Live Zero-PHI Gateway & Spool Observability (`src/spool.rs`, `src/metrics.rs`, `src/api.rs`, `src/cli.rs`, `src/openapi.rs`, `web/src/api/client.ts`, `web/src/App.tsx`, `web/src/styles.css`, `tests/integration_test.rs`, `web/e2e/viewer.spec.ts`)**:
+  - Added `GET /api/gateway/status` (`Read` role) reporting DIMSE/TLS/mTLS listener posture, allowed calling AEs, durable WAL spooler inflight bytes/utilization/studies and recent assemblies (SHA-256 hashes only, zero PHI), credential-redacted DIMSE/STOW-RS peers, and live gateway Prometheus counters, surfaced in the Workstation **Gateway** native `<dialog>` modal with live SSE auto-refresh on `study.assembled` and `prefetch.completed`.
+- **Gateway Control Plane: Live Peer `C-ECHO`/STOW-RS Probes & Admin Spool Flush (`src/dimse.rs`, `src/spool.rs`, `src/auth.rs`, `src/metrics.rs`, `src/api.rs`, `src/openapi.rs`, `web/src/api/client.ts`, `web/src/App.tsx`, `web/src/styles.css`, `tests/integration_test.rs`, `tests/pbt_hegel.rs`, `web/e2e/viewer.spec.ts`)**:
+  - Added `POST /api/gateway/peers/{ae}/test` (`Admin` role) for live 5s-bounded DIMSE `C-ECHO` (TCP/TLS/mTLS) and STOW-RS `OPTIONS` connectivity probes (`dicom_lance_gateway_peer_tests_total`), `POST /api/gateway/spool/flush` (`Admin` role) to force-assemble all or a single inflight study by 64-hex `study_uid_hash` (`dicom_lance_spool_manual_flushes_total`), and interactive **Test**, `Pass/Fail · Xms` badges, **Flush All**, and per-study **Flush** controls in the Workstation **Gateway** modal.
+
 ## [0.19.0] - 2026-12-18
 
 ### Added
