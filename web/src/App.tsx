@@ -95,6 +95,7 @@ import {
 import { computeCohortAnalytics } from './cornerstone/cohortCharts';
 import { DicomWorkspace } from './cornerstone/DicomWorkspace';
 import { purgeCornerstoneMemory } from './cornerstone/init';
+import { INITIAL_CATALOG_STATUS, resolveStatusAfterRefresh } from './statusMessage';
 import {
   formatDicomDateIso,
   formatPriorDeltaLabel,
@@ -188,7 +189,7 @@ export function App() {
   const [maxCtdiVol, setMaxCtdiVol] = useState('');
   const [pendingSliceIndex, setPendingSliceIndex] = useState<number | null>(null);
   const [pendingCompareSeriesUid, setPendingCompareSeriesUid] = useState<string | null>(null);
-  const [statusMessage, setStatusMessage] = useState('Initializing Lance v2.2 catalog...');
+  const [statusMessage, setStatusMessage] = useState(INITIAL_CATALOG_STATUS);
   const [busy, setBusy] = useState(false);
 
   const [authRequired, setAuthRequired] = useState(false);
@@ -566,6 +567,7 @@ export function App() {
       nextModality: string,
       nextMode: SearchMode,
       nextFilters: SearchFacetFilters = {},
+      options?: { preserveStatus?: boolean },
     ) => {
       const [studyResults, nextStats] = await Promise.all([
         searchStudies(nextQuery, nextModality, nextMode, nextFilters),
@@ -594,10 +596,9 @@ export function App() {
         return studyResults[0]?.series[0] ?? null;
       });
       const totalSeries = studyResults.reduce((acc, st) => acc + st.series.length, 0);
-      setStatusMessage(
-        studyResults.length === 0
-          ? 'No matching studies in Lance catalog.'
-          : `Showing ${studyResults.length} studies (${totalSeries} series).`,
+      const preserveStatus = options?.preserveStatus === true;
+      setStatusMessage((prev) =>
+        resolveStatusAfterRefresh(prev, studyResults.length, totalSeries, preserveStatus),
       );
     },
     [],
@@ -661,12 +662,18 @@ export function App() {
             window.clearTimeout(refreshTimer);
           }
           refreshTimer = window.setTimeout(() => {
-            void refreshData(query, modality, searchMode, {
-              bodyPart: bodyPart || undefined,
-              studyDateFrom: studyDateFrom || undefined,
-              studyDateTo: studyDateTo || undefined,
-              tag: cohortTag || undefined,
-            }).catch(() => undefined);
+            void refreshData(
+              query,
+              modality,
+              searchMode,
+              {
+                bodyPart: bodyPart || undefined,
+                studyDateFrom: studyDateFrom || undefined,
+                studyDateTo: studyDateTo || undefined,
+                tag: cohortTag || undefined,
+              },
+              { preserveStatus: true },
+            ).catch(() => undefined);
           }, 350);
         }
       },
@@ -1326,7 +1333,9 @@ export function App() {
         add_tags: addTags,
         remove_tags: removeTags,
       });
-      await refreshData(query, modality, searchMode, currentFacetFilters());
+      await refreshData(query, modality, searchMode, currentFacetFilters(), {
+        preserveStatus: true,
+      });
       bulkTagDialogRef.current?.close();
       setStatusMessage(
         `Bulk tagged ${report.series_updated}/${report.series_matched} series (series v${report.series_version}).`,
@@ -1496,7 +1505,9 @@ export function App() {
       );
       setInferenceResult(res);
       setStatusMessage(res.summary_text);
-      await refreshData(query, modality, searchMode, currentFacetFilters());
+      await refreshData(query, modality, searchMode, currentFacetFilters(), {
+        preserveStatus: true,
+      });
     } catch (err) {
       if (err instanceof ApiUnauthorizedError || err instanceof ApiForbiddenError) {
         inferenceDialogRef.current?.close();
@@ -1598,7 +1609,9 @@ export function App() {
       setStatusMessage(
         `Created DICOM Secondary Capture (${res.rows}×${res.columns} RGB) in Lance.`,
       );
-      await refreshData(query, modality, searchMode, currentFacetFilters());
+      await refreshData(query, modality, searchMode, currentFacetFilters(), {
+        preserveStatus: true,
+      });
     } catch (err) {
       if (err instanceof ApiUnauthorizedError || err instanceof ApiForbiddenError) {
         scDialogRef.current?.close();
@@ -2089,7 +2102,9 @@ export function App() {
           `Prefetched ${movedCount}/${report.selected_prior_uids.length} prior(s) from ${report.source_ae} (${report.total_completed_subops} instances).`,
         );
         if (movedCount > 0) {
-          await refreshData(query, modality, searchMode, currentFacetFilters());
+          await refreshData(query, modality, searchMode, currentFacetFilters(), {
+            preserveStatus: true,
+          });
         }
       }
     } catch (err) {
@@ -3172,7 +3187,9 @@ export function App() {
             deidentifyEnabled={Boolean(stats?.deidentify_enabled)}
             canAnnotate={canAnnotate}
             onCatalogUpdated={() =>
-              refreshData(query, modality, searchMode, currentFacetFilters())
+              refreshData(query, modality, searchMode, currentFacetFilters(), {
+                preserveStatus: true,
+              })
             }
           />
         </main>
