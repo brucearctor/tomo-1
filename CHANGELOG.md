@@ -4,6 +4,18 @@ All notable changes to **Tomo (`dicom-lance`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.21.0] - 2026-12-19
+
+### Added
+- **Durable Runtime Gateway Peer Registry CRUD & Workstation UI (`src/peers.rs`, `src/api.rs`, `src/cli.rs`, `src/openapi.rs`, `web/src/api/client.ts`, `web/src/App.tsx`, `web/src/styles.css`, `tests/integration_test.rs`, `web/e2e/viewer.spec.ts`)**:
+  - Added `POST /api/gateway/peers` and `DELETE /api/gateway/peers/{ae}` (`Admin` role) with atomic `<data_dir>/gateway_peers.json` persistence (static CLI/env peers remain immutable), `"gateway.peers_updated"` SSE broadcast event, credential redaction, and Workstation **Add Peer** / **Remove** controls in the **Gateway** modal.
+- **Enterprise Helm Chart Parity (`deploy/helm/dicom-lance/values.yaml`, `deploy/helm/dicom-lance/templates/deployment.yaml`, `deploy/helm/dicom-lance/templates/secret.yaml`, `docs/DEPLOYMENT.md`)**:
+  - Added Helm chart configuration parity for `rbac.disableStaticTokens`, `oidc.tenantClaim`, `oidc.expectedTenant`, `audit.stdoutJson`, `otlp.endpoint`, `storage.{warehouseUri,tenantSlug,registerLanceNamespace}`, and `embedder.{url,model,apiKey}`.
+- **Pure-Rust Operational & DICOM Transfer CLI (`tomo doctor`, `tomo echo`, `tomo send`) (`src/cli.rs`, `tests/integration_test.rs`, `.github/workflows/ci.yml`, `README.md`, `docs/DEPLOYMENT.md`)**:
+  - Added `tomo doctor` for strictly read-only offline inspection of Lance v2.2 datasets, SHA-256 audit hash-chain integrity, WAL spooler state, and persisted runtime JSON stores (`--json`).
+  - Added `tomo echo` standalone DICOM `C-ECHO` verification probe supporting plain TCP, `tls://host:port[?sni=...]`, and mTLS.
+  - Added `tomo send` batched recursive DICOM Part-10 push utility supporting both DIMSE `C-STORE` (TCP/TLS/mTLS) and DICOMweb `STOW-RS` (`stow://`, `stows://`, `http://`, `https://`) with zero PHI output and secret/URL redaction.
+
 ## [0.20.0] - 2026-12-19
 
 ### Added
