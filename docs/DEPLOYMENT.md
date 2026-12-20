@@ -57,6 +57,22 @@ helm upgrade --install tomo ./deploy/helm/dicom-lance \
 
 # Or directly from GHCR OCI registry on tagged releases:
 # helm upgrade --install tomo oci://ghcr.io/opentomo/charts/tomo --version 0.20.0
+
+# Hardened OIDC-only + tenant isolation + zero-PHI stdout audit + OTLP + warehouse + embedder example:
+helm upgrade --install tomo ./deploy/helm/dicom-lance \
+  --set rbac.disableStaticTokens=true \
+  --set oidc.enabled=true \
+  --set oidc.issuer="https://idp.example.org" \
+  --set oidc.tenantClaim="org.tenant" \
+  --set oidc.expectedTenant="east-clinic" \
+  --set audit.stdoutJson=true \
+  --set otlp.endpoint="http://otel-collector:4317" \
+  --set storage.warehouseUri="s3://my-bucket/warehouse" \
+  --set storage.tenantSlug="east-clinic" \
+  --set storage.registerLanceNamespace=true \
+  --set embedder.url="https://embed.example.org/v1/embeddings" \
+  --set embedder.model="biomedclip" \
+  --set embedder.apiKey="replace-with-embed-token"
 ```
 
 ### Key Manifest Design Decisions

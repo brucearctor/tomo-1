@@ -43,6 +43,18 @@ spec:
             - name: DATASET_URI
               value: {{ .Values.storage.datasetUri | quote }}
             {{- end }}
+            {{- if .Values.storage.warehouseUri }}
+            - name: LANCE_WAREHOUSE_URI
+              value: {{ .Values.storage.warehouseUri | quote }}
+            {{- end }}
+            {{- if .Values.storage.tenantSlug }}
+            - name: TENANT_SLUG
+              value: {{ .Values.storage.tenantSlug | quote }}
+            {{- end }}
+            {{- if .Values.storage.registerLanceNamespace }}
+            - name: REGISTER_LANCE_NAMESPACE
+              value: "true"
+            {{- end }}
             - name: SEED_ON_START
               value: {{ .Values.seedOnStart | quote }}
             - name: ALLOW_DIRECTORY_INGEST
@@ -64,6 +76,29 @@ spec:
             {{- if .Values.audit.enabled }}
             - name: AUDIT_LOG_PATH
               value: {{ .Values.audit.path | quote }}
+            {{- end }}
+            {{- if .Values.audit.stdoutJson }}
+            - name: AUDIT_STDOUT_JSON
+              value: "true"
+            {{- end }}
+            {{- if .Values.otlp.endpoint }}
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: {{ .Values.otlp.endpoint | quote }}
+            {{- end }}
+            {{- if .Values.embedder.url }}
+            - name: EMBEDDER_URL
+              value: {{ .Values.embedder.url | quote }}
+            {{- if .Values.embedder.model }}
+            - name: EMBEDDER_MODEL
+              value: {{ .Values.embedder.model | quote }}
+            {{- end }}
+            {{- if .Values.embedder.apiKey }}
+            - name: EMBEDDER_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "dicom-lance.secretName" . }}
+                  key: EMBEDDER_API_KEY
+            {{- end }}
             {{- end }}
             {{- if .Values.webhooks.url }}
             - name: WEBHOOK_URL
@@ -183,6 +218,10 @@ spec:
             {{- end }}
             {{- end }}
             {{- end }}
+            {{- if .Values.rbac.disableStaticTokens }}
+            - name: DISABLE_STATIC_TOKENS
+              value: "true"
+            {{- else }}
             {{- if .Values.rbac.apiToken }}
             - name: API_TOKEN
               valueFrom:
@@ -211,6 +250,7 @@ spec:
                   name: {{ include "dicom-lance.secretName" . }}
                   key: API_TOKEN_ADMIN
             {{- end }}
+            {{- end }}
             {{- if .Values.oidc.enabled }}
             - name: OIDC_ISSUER
               value: {{ .Values.oidc.issuer | quote }}
@@ -230,6 +270,14 @@ spec:
             {{- end }}
             - name: OIDC_JWKS_TTL_SECS
               value: {{ .Values.oidc.jwksTtlSecs | quote }}
+            {{- if .Values.oidc.tenantClaim }}
+            - name: OIDC_TENANT_CLAIM
+              value: {{ .Values.oidc.tenantClaim | quote }}
+            {{- end }}
+            {{- if .Values.oidc.expectedTenant }}
+            - name: EXPECTED_TENANT
+              value: {{ .Values.oidc.expectedTenant | quote }}
+            {{- end }}
             {{- end }}
             - name: DEIDENTIFY_SALT
               valueFrom:

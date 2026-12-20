@@ -20,6 +20,7 @@ deidentify:
 
 rbac:
   existingSecret: ""
+  disableStaticTokens: false
   apiToken: "replace-with-strong-random-token"
   readTokens: ""
   annotateTokens: ""
@@ -33,10 +34,21 @@ oidc:
   roleClaim: "roles"
   defaultRole: ""
   jwksTtlSecs: 300
+  tenantClaim: ""
+  expectedTenant: ""
 
 audit:
   enabled: true
   path: "/data/audit.ndjson"
+  stdoutJson: false
+
+otlp:
+  endpoint: ""
+
+embedder:
+  url: ""
+  model: ""
+  apiKey: ""
 
 webhooks:
   url: ""
@@ -90,6 +102,9 @@ dimse:
 
 storage:
   datasetUri: ""
+  warehouseUri: ""
+  tenantSlug: ""
+  registerLanceNamespace: false
 
 persistence:
   enabled: true

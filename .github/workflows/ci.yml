@@ -101,6 +101,20 @@ jobs:
           helm template dicom-lance deploy/helm/dicom-lance --set dimse.ingestMode=both --set dimse.spool.dir=/data/spool | grep -q 'SPOOL_DIR'
           helm template dicom-lance deploy/helm/dicom-lance --set dimse.ingestMode=both --set dimse.spool.dir=/data/spool | grep -q 'SPOOL_MAX_INFLIGHT_BYTES'
           helm template dicom-lance deploy/helm/dicom-lance --set dimse.ingestMode=both --set dimse.spool.dir=/data/spool | grep -q 'SPOOL_MAX_HISTORY_ENTRIES'
+          rendered_oidc=$(helm template dicom-lance deploy/helm/dicom-lance --set rbac.disableStaticTokens=true --set oidc.enabled=true --set oidc.issuer=https://idp.example.org --set oidc.tenantClaim=org.tenant --set oidc.expectedTenant=east-clinic --set audit.stdoutJson=true --set otlp.endpoint=http://otel-collector:4317 --set storage.warehouseUri=s3://bucket/wh --set storage.tenantSlug=clinic-a --set storage.registerLanceNamespace=true --set embedder.url=https://embed.example.org/v1/embeddings --set embedder.model=biomedclip --set embedder.apiKey=embed-secret)
+          echo "$rendered_oidc" | grep -q 'DISABLE_STATIC_TOKENS'
+          echo "$rendered_oidc" | grep -q 'OIDC_TENANT_CLAIM'
+          echo "$rendered_oidc" | grep -q 'EXPECTED_TENANT'
+          echo "$rendered_oidc" | grep -q 'AUDIT_STDOUT_JSON'
+          echo "$rendered_oidc" | grep -q 'OTEL_EXPORTER_OTLP_ENDPOINT'
+          echo "$rendered_oidc" | grep -q 'LANCE_WAREHOUSE_URI'
+          echo "$rendered_oidc" | grep -q 'TENANT_SLUG'
+          echo "$rendered_oidc" | grep -q 'REGISTER_LANCE_NAMESPACE'
+          echo "$rendered_oidc" | grep -q 'EMBEDDER_URL'
+          echo "$rendered_oidc" | grep -q 'EMBEDDER_MODEL'
+          echo "$rendered_oidc" | grep -q 'EMBEDDER_API_KEY'
+          ! echo "$rendered_oidc" | grep -qE 'name: API_TOKEN$'
+          ! echo "$rendered_oidc" | grep -qE '^\s+API_TOKEN:'
 
       - name: Validate Docker Compose (default, MinIO S3 profile, and OHIF v3 example)
         run: |
