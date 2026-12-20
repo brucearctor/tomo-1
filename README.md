@@ -113,6 +113,7 @@ tomo send 127.0.0.1:11112 ./study-dir --called-ae DICOMLANCE --json
 DEID_SALT="<secret>" tomo deid ./study-dir --output ./study-deid --profile retain_longitudinal_dates --json
 tomo dump ./study-dir/slice-0.dcm --redact-phi --json
 DEID_SALT="<secret>" tomo ingest ./study-dir --data-dir ./data --deidentify --json
+tomo export --data-dir ./data --kind series --format parquet --output ./series.parquet --json
 
 # Or start HTTP (:8090) + DIMSE SCP (:11112) with persistent storage via Docker Compose
 docker compose up -d

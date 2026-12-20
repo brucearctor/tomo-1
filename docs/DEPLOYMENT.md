@@ -175,7 +175,7 @@ docker build -t dicom-lance:0.22.0 .
 
 The container image provides both `/usr/local/bin/dicom-lance` and `/usr/local/bin/tomo` (symlinked aliases), so either CLI name works seamlessly.
 
-### Offline Diagnostics, De-Identification, Ingest & DICOM Transfer CLI (`tomo doctor`, `tomo dump`, `tomo ingest`, `tomo deid`, `tomo echo`, `tomo find`, `tomo get`, `tomo send`)
+### Offline Diagnostics, De-Identification, Ingest, Export & DICOM Transfer CLI (`tomo doctor`, `tomo dump`, `tomo ingest`, `tomo export`, `tomo deid`, `tomo echo`, `tomo find`, `tomo get`, `tomo send`)
 
 ```bash
 # Strictly read-only inspection of Lance v2.2 datasets, SHA-256 audit hash-chain, spool WAL, and runtime JSON stores
@@ -187,6 +187,11 @@ tomo dump ./study-dir/slice-0.dcm --tag 0008,0060 --tag 0028,0010 --json
 
 # Offline DICOM-to-Lance v2.2 Blob V2 batch ingestor (local or s3:// / gs:// / az://, no HTTP server required)
 DEID_SALT="<secret>" tomo ingest ./study-dir --dataset-uri /data --deidentify --profile retain_longitudinal_dates --json
+
+# Offline Lance cohort (Parquet, Arrow IPC, CSV, NDJSON, JSON) & 3D NIfTI-1 (.nii.gz / .nii) exporter
+tomo export --data-dir /data --kind series --format parquet --output ./series.parquet --json
+tomo export --data-dir /data --kind frames --format arrow --limit 1000 --output ./frames.arrow --json
+tomo export --data-dir /data --kind nifti --study-uid 1.2.3 --series-uid 1.2.3.1 --output ./volume.nii.gz --json
 
 # Offline HIPAA / DICOM PS3.15 de-identification into a PHI-free remapped UID hierarchy (fail-closed salt guard)
 DEID_SALT="<secret>" tomo deid ./study-dir --output ./study-deid --profile retain_longitudinal_dates --json

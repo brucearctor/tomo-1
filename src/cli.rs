@@ -185,6 +185,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if raw_args.first().map(String::as_str) == Some("ingest") {
         return run_ingest_subcommand(&raw_args[1..]).await;
     }
+    if raw_args.first().map(String::as_str) == Some("export") {
+        return run_export_subcommand(&raw_args[1..]).await;
+    }
 
     for flag in &raw_args {
         match flag.as_str() {
@@ -195,7 +198,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             "-h" | "--help" => {
                 println!(
                     "Tomo (dicom-lance) v{} — Open Medical Imaging Lakehouse\n\n\
-                     USAGE:\n  tomo [OPTIONS]          (or dicom-lance [OPTIONS])\n  tomo query [OPTIONS] <SQL>\n  tomo doctor [OPTIONS]\n  tomo echo [OPTIONS] <TARGET>\n  tomo send [OPTIONS] <TARGET> <PATH>...\n  tomo deid [OPTIONS] <PATH>...\n  tomo find [OPTIONS] <TARGET>\n  tomo get [OPTIONS] <TARGET>\n  tomo dump [OPTIONS] <FILE>\n  tomo ingest [OPTIONS] <PATH>...\n\n\
+                     USAGE:\n  tomo [OPTIONS]          (or dicom-lance [OPTIONS])\n  tomo query [OPTIONS] <SQL>\n  tomo doctor [OPTIONS]\n  tomo echo [OPTIONS] <TARGET>\n  tomo send [OPTIONS] <TARGET> <PATH>...\n  tomo deid [OPTIONS] <PATH>...\n  tomo find [OPTIONS] <TARGET>\n  tomo get [OPTIONS] <TARGET>\n  tomo dump [OPTIONS] <FILE>\n  tomo ingest [OPTIONS] <PATH>...\n  tomo export [OPTIONS]\n\n\
                      OPTIONS:\n  \
                        --host <ADDR>              HTTP bind address (default: 127.0.0.1)\n  \
                        --port <PORT>              HTTP/DICOMweb port (default: 8090)\n  \
@@ -2070,6 +2073,58 @@ mod tests {
         assert!(!report.ok);
         assert!(report.detail.contains("default salt"));
         assert!(!tmp.path().join("lake").exists());
+    }
+
+    #[tokio::test]
+    async fn export_kind_parsing_and_nifti_requires_study_and_series_uids() {
+        assert_eq!(ExportKind::parse("series").unwrap(), ExportKind::Series);
+        assert_eq!(ExportKind::parse("FRAMES").unwrap(), ExportKind::Frames);
+        assert_eq!(ExportKind::parse("nifti").unwrap(), ExportKind::Nifti);
+        assert_eq!(ExportKind::parse("nii").unwrap(), ExportKind::Nifti);
+        assert!(ExportKind::parse("invalid").is_err());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let no_study = run_export_offline(&ExportCliOptions {
+            dataset_uri: tmp.path().display().to_string(),
+            warehouse_uri: None,
+            tenant_slug: None,
+            kind: ExportKind::Nifti,
+            format: Some("nii.gz".to_string()),
+            output_path: tmp.path().join("out.nii.gz"),
+            version: None,
+            study_uid: None,
+            series_uid: Some("1.2.3.1".to_string()),
+            modality: None,
+            patient_id: None,
+            cohort_tag: None,
+            limit: None,
+            no_gzip: false,
+            json: true,
+        })
+        .await;
+        assert!(!no_study.ok);
+        assert!(no_study.detail.contains("study-uid"));
+
+        let no_series = run_export_offline(&ExportCliOptions {
+            dataset_uri: tmp.path().display().to_string(),
+            warehouse_uri: None,
+            tenant_slug: None,
+            kind: ExportKind::Nifti,
+            format: Some("nii.gz".to_string()),
+            output_path: tmp.path().join("out.nii.gz"),
+            version: None,
+            study_uid: Some("1.2.3".to_string()),
+            series_uid: None,
+            modality: None,
+            patient_id: None,
+            cohort_tag: None,
+            limit: None,
+            no_gzip: false,
+            json: true,
+        })
+        .await;
+        assert!(!no_series.ok);
+        assert!(no_series.detail.contains("series-uid"));
     }
 }
 
@@ -6012,6 +6067,518 @@ async fn run_ingest_subcommand(args: &[String]) -> Result<(), Box<dyn std::error
             report.files_discovered,
             report.batches,
             report.deidentified,
+            report.latency_ms,
+            report.detail
+        );
+    }
+
+    if report.ok {
+        Ok(())
+    } else {
+        Err(report.detail.into())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportKind {
+    Series,
+    Frames,
+    Nifti,
+}
+
+impl ExportKind {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "series" => Ok(Self::Series),
+            "frames" | "frame" => Ok(Self::Frames),
+            "nifti" | "nii" => Ok(Self::Nifti),
+            other => Err(format!(
+                "unsupported export kind {other:?}; expected series, frames, or nifti"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Series => "series",
+            Self::Frames => "frames",
+            Self::Nifti => "nifti",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ExportCliOptions {
+    pub dataset_uri: String,
+    pub warehouse_uri: Option<String>,
+    pub tenant_slug: Option<String>,
+    pub kind: ExportKind,
+    pub format: Option<String>,
+    pub output_path: PathBuf,
+    pub version: Option<u64>,
+    pub study_uid: Option<String>,
+    pub series_uid: Option<String>,
+    pub modality: Option<String>,
+    pub patient_id: Option<String>,
+    pub cohort_tag: Option<String>,
+    pub limit: Option<usize>,
+    pub no_gzip: bool,
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ExportCliReport {
+    pub ok: bool,
+    pub kind: String,
+    pub format: String,
+    pub dataset_uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dataset_version: Option<u64>,
+    pub output_path: String,
+    pub rows_exported: usize,
+    pub bytes_written: u64,
+    pub latency_ms: u64,
+    pub detail: String,
+}
+
+/// Offline exporter writing Lance v2.2 cohorts (Parquet, Arrow IPC, CSV, NDJSON, JSON) or 3D NIfTI-1 volumes.
+pub async fn run_export_offline(opts: &ExportCliOptions) -> ExportCliReport {
+    let started = std::time::Instant::now();
+    let make_err = |dataset_uri: String, fmt: String, detail: String| ExportCliReport {
+        ok: false,
+        kind: opts.kind.as_str().to_string(),
+        format: fmt,
+        dataset_uri,
+        dataset_version: None,
+        output_path: opts.output_path.display().to_string(),
+        rows_exported: 0,
+        bytes_written: 0,
+        latency_ms: started.elapsed().as_millis() as u64,
+        detail,
+    };
+
+    let (storage_scheme, storage_options) = build_storage_options_from_env();
+    let store = if let Some(ref wh_uri) = opts.warehouse_uri {
+        match DicomLanceStore::from_warehouse_uri(
+            wh_uri,
+            &storage_scheme,
+            opts.tenant_slug.as_deref(),
+            storage_options,
+            false,
+        ) {
+            Ok(st) => st,
+            Err(err) => {
+                return make_err(
+                    wh_uri.clone(),
+                    opts.format.clone().unwrap_or_default(),
+                    err.to_string(),
+                );
+            }
+        }
+    } else {
+        let resolved_uri = translate_storage_uri(&opts.dataset_uri, &storage_scheme);
+        match DicomLanceStore::from_uri(&resolved_uri) {
+            Ok(st) => st.with_storage_options(storage_options),
+            Err(err) => {
+                return make_err(
+                    resolved_uri,
+                    opts.format.clone().unwrap_or_default(),
+                    err.to_string(),
+                );
+            }
+        }
+    };
+
+    let resolved_uri = store.root_uri().to_string();
+    let (fmt_label, dataset_version, rows_exported, bytes): (String, Option<u64>, usize, Vec<u8>) =
+        match opts.kind {
+            ExportKind::Series => {
+                let raw_fmt = opts.format.as_deref().unwrap_or("parquet");
+                let fmt = match crate::export::negotiate_cohort_format(Some(raw_fmt), None) {
+                    Ok(f) => f,
+                    Err(e) => return make_err(resolved_uri, raw_fmt.to_string(), e),
+                };
+                let (ver, mut rows) = match store
+                    .query_series_rows_at_version(
+                        opts.version,
+                        opts.study_uid.as_deref(),
+                        opts.modality.as_deref(),
+                        opts.patient_id.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(pair) => pair,
+                    Err(e) => return make_err(resolved_uri, fmt.as_str().to_string(), e.to_string()),
+                };
+                if let Some(tag) = opts
+                    .cohort_tag
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    rows.retain(|r| r.cohort_tags.iter().any(|t| t.eq_ignore_ascii_case(tag)));
+                }
+                if let Some(limit) = opts.limit {
+                    rows.truncate(limit.clamp(1, 100_000));
+                }
+                let encoded = match fmt {
+                    crate::export::CohortFormat::Csv => {
+                        Ok(crate::export::format_series_cohort_csv(&rows).into_bytes())
+                    }
+                    crate::export::CohortFormat::Ndjson => {
+                        crate::export::format_cohort_ndjson(&rows)
+                            .map(String::into_bytes)
+                            .map_err(|e| e.to_string())
+                    }
+                    crate::export::CohortFormat::Json => {
+                        serde_json::to_vec_pretty(&rows).map_err(|e| e.to_string())
+                    }
+                    crate::export::CohortFormat::Parquet => {
+                        crate::export::format_series_cohort_parquet(&rows)
+                    }
+                    crate::export::CohortFormat::ArrowIpc => {
+                        crate::export::format_series_cohort_arrow_ipc(&rows)
+                    }
+                };
+                let data = match encoded {
+                    Ok(d) => d,
+                    Err(e) => return make_err(resolved_uri, fmt.as_str().to_string(), e),
+                };
+                (fmt.as_str().to_string(), Some(ver), rows.len(), data)
+            }
+            ExportKind::Frames => {
+                let raw_fmt = opts.format.as_deref().unwrap_or("parquet");
+                let fmt = match crate::export::negotiate_cohort_format(Some(raw_fmt), None) {
+                    Ok(f) => f,
+                    Err(e) => return make_err(resolved_uri, raw_fmt.to_string(), e),
+                };
+                let (ver, rows) = match store
+                    .query_frame_cohort_at_version(
+                        opts.version,
+                        opts.study_uid.as_deref(),
+                        opts.series_uid.as_deref(),
+                        opts.modality.as_deref(),
+                        opts.limit.map(|n| n.clamp(1, 500_000)),
+                    )
+                    .await
+                {
+                    Ok(pair) => pair,
+                    Err(e) => return make_err(resolved_uri, fmt.as_str().to_string(), e.to_string()),
+                };
+                let encoded = match fmt {
+                    crate::export::CohortFormat::Csv => {
+                        Ok(crate::export::format_frames_cohort_csv(&rows).into_bytes())
+                    }
+                    crate::export::CohortFormat::Ndjson => {
+                        crate::export::format_cohort_ndjson(&rows)
+                            .map(String::into_bytes)
+                            .map_err(|e| e.to_string())
+                    }
+                    crate::export::CohortFormat::Json => {
+                        serde_json::to_vec_pretty(&rows).map_err(|e| e.to_string())
+                    }
+                    crate::export::CohortFormat::Parquet => {
+                        crate::export::format_frames_cohort_parquet(&rows)
+                    }
+                    crate::export::CohortFormat::ArrowIpc => {
+                        crate::export::format_frames_cohort_arrow_ipc(&rows)
+                    }
+                };
+                let data = match encoded {
+                    Ok(d) => d,
+                    Err(e) => return make_err(resolved_uri, fmt.as_str().to_string(), e),
+                };
+                (fmt.as_str().to_string(), Some(ver), rows.len(), data)
+            }
+            ExportKind::Nifti => {
+                let gzip = !opts.no_gzip
+                    && !matches!(
+                        opts.format
+                            .as_deref()
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .as_deref(),
+                        Some("nii" | "uncompressed")
+                    );
+                let fmt_label = if gzip { "nii.gz" } else { "nii" }.to_string();
+                let Some(study_uid) = opts
+                    .study_uid
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return make_err(
+                        resolved_uri,
+                        fmt_label,
+                        "NIfTI export requires --study-uid <UID>".to_string(),
+                    );
+                };
+                let Some(series_uid) = opts
+                    .series_uid
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return make_err(
+                        resolved_uri,
+                        fmt_label,
+                        "NIfTI export requires --series-uid <UID>".to_string(),
+                    );
+                };
+                let (_series, slices) = match store
+                    .read_series_volume_for_nifti(study_uid, series_uid)
+                    .await
+                {
+                    Ok(pair) => pair,
+                    Err(e) => return make_err(resolved_uri, fmt_label, e.to_string()),
+                };
+                let slice_count = slices.len();
+                let data = match tokio::task::spawn_blocking(move || {
+                    crate::nifti::encode_nifti_volume(&slices, gzip)
+                })
+                .await
+                {
+                    Ok(Ok(buf)) => buf,
+                    Ok(Err(e)) => return make_err(resolved_uri, fmt_label, e.to_string()),
+                    Err(e) => {
+                        return make_err(
+                            resolved_uri,
+                            fmt_label,
+                            format!("NIfTI encoding task failed: {e}"),
+                        );
+                    }
+                };
+                (fmt_label, None, slice_count, data)
+            }
+        };
+
+    if let Some(parent) = opts.output_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Err(e) = tokio::fs::create_dir_all(parent).await {
+                return make_err(
+                    resolved_uri,
+                    fmt_label,
+                    format!("failed creating output directory {}: {e}", parent.display()),
+                );
+            }
+        }
+    }
+    if let Err(e) = tokio::fs::write(&opts.output_path, &bytes).await {
+        return make_err(
+            resolved_uri,
+            fmt_label,
+            format!("failed writing {}: {e}", opts.output_path.display()),
+        );
+    }
+
+    let bytes_written = bytes.len() as u64;
+    ExportCliReport {
+        ok: true,
+        kind: opts.kind.as_str().to_string(),
+        format: fmt_label.clone(),
+        dataset_uri: resolved_uri,
+        dataset_version,
+        output_path: opts.output_path.display().to_string(),
+        rows_exported,
+        bytes_written,
+        latency_ms: started.elapsed().as_millis() as u64,
+        detail: format!(
+            "exported {rows_exported} {} item(s) as {fmt_label} ({bytes_written} bytes)",
+            opts.kind.as_str()
+        ),
+    }
+}
+
+fn print_export_usage() {
+    println!(
+        "Tomo (dicom-lance) v{} — Offline Lance Cohort & 3D NIfTI-1 Exporter\n\n\
+         USAGE:\n  tomo export [OPTIONS]\n\n\
+         OPTIONS:\n  \
+           --dataset-uri <URI>        Local path or s3:// / gs:// / az:// Lance URI (default: ./data)\n  \
+           --data-dir <PATH>          Alias for --dataset-uri\n  \
+           --warehouse-uri <URI>      Lance warehouse root URI (supports storage:// translation)\n  \
+           --tenant-slug <SLUG>       Tenant slug for per-tenant warehouse layout (tenant_<slug>)\n  \
+           --kind <KIND>              series | frames | nifti (default: series)\n  \
+           --format <FMT>             parquet | arrow | csv | ndjson | json | nii.gz | nii (default: parquet)\n  \
+           -o, --output <PATH>        Output file path (required)\n  \
+           --version <VER>            Optional Lance time-travel snapshot version (series/frames)\n  \
+           --study-uid <UID>          Filter by StudyInstanceUID (required for nifti)\n  \
+           --series-uid <UID>         Filter by SeriesInstanceUID (required for nifti)\n  \
+           --modality <MOD>           Filter by modality (series/frames)\n  \
+           --patient-id <ID>          Filter by PatientID (series)\n  \
+           --tag <TAG>                Filter by cohort tag (series)\n  \
+           --limit <N>                Maximum rows to export (series/frames)\n  \
+           --no-gzip                  Write uncompressed .nii instead of .nii.gz (nifti)\n  \
+           --json                     Emit structured zero-PHI JSON report\n  \
+           -h, --help                 Print help and exit",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+async fn run_export_subcommand(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut output_path: Option<PathBuf> = None;
+    let mut kind_explicit = false;
+    let mut opts = ExportCliOptions {
+        dataset_uri: default_dataset_uri(),
+        warehouse_uri: std::env::var("LANCE_WAREHOUSE_URI")
+            .ok()
+            .filter(|v| !v.trim().is_empty()),
+        tenant_slug: std::env::var("TENANT_SLUG")
+            .ok()
+            .filter(|v| !v.trim().is_empty()),
+        kind: ExportKind::Series,
+        format: None,
+        output_path: PathBuf::new(),
+        version: None,
+        study_uid: None,
+        series_uid: None,
+        modality: None,
+        patient_id: None,
+        cohort_tag: None,
+        limit: None,
+        no_gzip: false,
+        json: false,
+    };
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_export_usage();
+                return Ok(());
+            }
+            "--data-dir" | "--dataset-uri" => {
+                i += 1;
+                opts.dataset_uri = args
+                    .get(i)
+                    .ok_or("missing value after --data-dir / --dataset-uri")?
+                    .clone();
+            }
+            "--warehouse-uri" => {
+                i += 1;
+                opts.warehouse_uri = Some(
+                    args.get(i)
+                        .ok_or("missing value after --warehouse-uri")?
+                        .clone(),
+                );
+            }
+            "--tenant-slug" => {
+                i += 1;
+                opts.tenant_slug = Some(
+                    args.get(i)
+                        .ok_or("missing value after --tenant-slug")?
+                        .clone(),
+                );
+            }
+            "--kind" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value after --kind")?;
+                opts.kind = ExportKind::parse(raw)?;
+                kind_explicit = true;
+            }
+            "--format" => {
+                i += 1;
+                opts.format = Some(args.get(i).ok_or("missing value after --format")?.clone());
+            }
+            "-o" | "--output" => {
+                i += 1;
+                output_path = Some(PathBuf::from(
+                    args.get(i).ok_or("missing value after -o / --output")?,
+                ));
+            }
+            "--version" => {
+                i += 1;
+                opts.version = Some(
+                    args.get(i)
+                        .ok_or("missing value after --version")?
+                        .parse()?,
+                );
+            }
+            "--study-uid" => {
+                i += 1;
+                opts.study_uid = Some(
+                    args.get(i)
+                        .ok_or("missing value after --study-uid")?
+                        .clone(),
+                );
+            }
+            "--series-uid" => {
+                i += 1;
+                opts.series_uid = Some(
+                    args.get(i)
+                        .ok_or("missing value after --series-uid")?
+                        .clone(),
+                );
+            }
+            "--modality" => {
+                i += 1;
+                opts.modality = Some(
+                    args.get(i)
+                        .ok_or("missing value after --modality")?
+                        .clone(),
+                );
+            }
+            "--patient-id" => {
+                i += 1;
+                opts.patient_id = Some(
+                    args.get(i)
+                        .ok_or("missing value after --patient-id")?
+                        .clone(),
+                );
+            }
+            "--tag" => {
+                i += 1;
+                opts.cohort_tag = Some(args.get(i).ok_or("missing value after --tag")?.clone());
+            }
+            "--limit" => {
+                i += 1;
+                opts.limit = Some(
+                    args.get(i)
+                        .ok_or("missing value after --limit")?
+                        .parse()?,
+                );
+            }
+            "--no-gzip" => {
+                opts.no_gzip = true;
+            }
+            "--json" => {
+                opts.json = true;
+            }
+            other => {
+                return Err(format!("unknown export option: {other}").into());
+            }
+        }
+        i += 1;
+    }
+
+    if !kind_explicit {
+        if let Some(ref fmt) = opts.format {
+            if matches!(
+                fmt.trim().to_ascii_lowercase().as_str(),
+                "nifti" | "nii" | "nii.gz"
+            ) {
+                opts.kind = ExportKind::Nifti;
+            }
+        }
+    }
+
+    let Some(out) = output_path else {
+        print_export_usage();
+        return Err("missing required -o / --output <PATH>".into());
+    };
+    opts.output_path = out;
+
+    let report = run_export_offline(&opts).await;
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "EXPORT [{}|{}] -> {}: {} rows ({} bytes) [{}ms]: {}",
+            report.kind,
+            report.format,
+            report.output_path,
+            report.rows_exported,
+            report.bytes_written,
             report.latency_ms,
             report.detail
         );

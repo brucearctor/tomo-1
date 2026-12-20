@@ -317,6 +317,12 @@ jobs:
           docker exec dicom-lance-smoke /usr/local/bin/tomo dump /tmp/instance.dcm --redact-phi --json | jq -e '.ok == true and .phi_redacted == true and (.meta.rows > 0) and (.meta.columns > 0) and ([.elements[] | select(.keyword == "PatientName") | .value] | all(. == "[REDACTED]"))'
           docker exec dicom-lance-smoke /usr/local/bin/tomo ingest /tmp/instance.dcm --data-dir /tmp/offline-ingest --deidentify --salt ci-ingest-salt --json | jq -e '.ok == true and .deidentified == true and .files_discovered == 1 and .frames_ingested == 1 and .series_ingested == 1'
           docker exec dicom-lance-smoke /usr/local/bin/tomo doctor --data-dir /tmp/offline-ingest --json | jq -e '.ok == true and .lance.series_rows == 1 and .lance.frames_rows == 1'
+          docker exec dicom-lance-smoke /usr/local/bin/tomo export --data-dir /data --kind series --format parquet --output /tmp/series.parquet --json | jq -e '.ok == true and .format == "parquet" and .rows_exported == 4 and .bytes_written > 0'
+          docker exec dicom-lance-smoke bash -c 'test "$(od -An -N4 -tx1 /tmp/series.parquet | tr -d " \n")" = "50415231"'
+          docker exec dicom-lance-smoke /usr/local/bin/tomo export --data-dir /data --kind frames --format arrow --limit 16 --output /tmp/frames.arrow --json | jq -e '.ok == true and .format == "arrow" and .rows_exported == 16 and .bytes_written > 0'
+          docker exec dicom-lance-smoke bash -c 'test "$(od -An -N6 -tx1 /tmp/frames.arrow | tr -d " \n")" = "4152524f5731"'
+          docker exec dicom-lance-smoke /usr/local/bin/tomo export --data-dir /data --kind nifti --study-uid 1.2.826.0.1.3680043.10.5432.2001 --series-uid 1.2.826.0.1.3680043.10.5432.2001.1 --output /tmp/brain.nii.gz --json | jq -e '.ok == true and .format == "nii.gz" and .rows_exported == 48 and .bytes_written > 0'
+          docker exec dicom-lance-smoke bash -c 'test "$(od -An -N2 -tx1 /tmp/brain.nii.gz | tr -d " \n")" = "1f8b"'
           curl -sf "http://127.0.0.1:18095/wado?requestType=WADO&studyUID=1.2.826.0.1.3680043.10.5432.1001&seriesUID=1.2.826.0.1.3680043.10.5432.1001.1&objectUID=1.2.826.0.1.3680043.10.5432.1001.1.1&contentType=application/dicom" -o /tmp/wado-uri.dcm
           test "$(od -An -j128 -N4 -tx1 /tmp/wado-uri.dcm | tr -d ' \n')" = "4449434d"
           curl -sf "http://127.0.0.1:18095/wado?requestType=WADO&studyUID=1.2.826.0.1.3680043.10.5432.1001&seriesUID=1.2.826.0.1.3680043.10.5432.1001.1&objectUID=1.2.826.0.1.3680043.10.5432.1001.1.1&contentType=image/png&windowCenter=-600&windowWidth=1500" -o /tmp/wado-uri.png

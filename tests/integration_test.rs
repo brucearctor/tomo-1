@@ -13474,3 +13474,91 @@ async fn test_cli_dump_and_ingest_subcommands_end_to_end() {
         );
     }
 }
+
+#[tokio::test]
+async fn test_cli_export_subcommand_parquet_arrow_and_nifti_end_to_end() {
+    let tmp = TempDir::new().unwrap();
+    let lake_dir = tmp.path().join("export-lake");
+    let store = Arc::new(DicomLanceStore::new(&lake_dir));
+    seed_phantoms_into_store(&store).await.unwrap();
+
+    // 1. Series Parquet export (CT filter -> 1 series)
+    let parquet_path = tmp.path().join("exports/series.parquet");
+    let pq_report = dicom_lance::cli::run_export_offline(&dicom_lance::cli::ExportCliOptions {
+        dataset_uri: lake_dir.display().to_string(),
+        warehouse_uri: None,
+        tenant_slug: None,
+        kind: dicom_lance::cli::ExportKind::Series,
+        format: Some("parquet".to_string()),
+        output_path: parquet_path.clone(),
+        version: None,
+        study_uid: None,
+        series_uid: None,
+        modality: Some("CT".to_string()),
+        patient_id: None,
+        cohort_tag: None,
+        limit: None,
+        no_gzip: false,
+        json: true,
+    })
+    .await;
+    assert!(pq_report.ok, "expected parquet export success: {pq_report:?}");
+    assert_eq!(pq_report.rows_exported, 1);
+    assert!(pq_report.bytes_written > 0);
+    assert!(pq_report.dataset_version.is_some());
+    let pq_bytes = std::fs::read(&parquet_path).unwrap();
+    assert_eq!(&pq_bytes[..4], b"PAR1");
+
+    // 2. Frames Arrow IPC export (limit 10)
+    let arrow_path = tmp.path().join("exports/frames.arrow");
+    let ar_report = dicom_lance::cli::run_export_offline(&dicom_lance::cli::ExportCliOptions {
+        dataset_uri: lake_dir.display().to_string(),
+        warehouse_uri: None,
+        tenant_slug: None,
+        kind: dicom_lance::cli::ExportKind::Frames,
+        format: Some("arrow".to_string()),
+        output_path: arrow_path.clone(),
+        version: None,
+        study_uid: None,
+        series_uid: None,
+        modality: None,
+        patient_id: None,
+        cohort_tag: None,
+        limit: Some(10),
+        no_gzip: false,
+        json: true,
+    })
+    .await;
+    assert!(ar_report.ok, "expected arrow export success: {ar_report:?}");
+    assert_eq!(ar_report.rows_exported, 10);
+    let ar_bytes = std::fs::read(&arrow_path).unwrap();
+    assert_eq!(&ar_bytes[..6], b"ARROW1");
+
+    // 3. 3D NIfTI-1 (.nii.gz) volume export (Brain MR phantom = 48 slices)
+    let nii_path = tmp.path().join("exports/brain.nii.gz");
+    let nii_report = dicom_lance::cli::run_export_offline(&dicom_lance::cli::ExportCliOptions {
+        dataset_uri: lake_dir.display().to_string(),
+        warehouse_uri: None,
+        tenant_slug: None,
+        kind: dicom_lance::cli::ExportKind::Nifti,
+        format: Some("nii.gz".to_string()),
+        output_path: nii_path.clone(),
+        version: None,
+        study_uid: Some("1.2.826.0.1.3680043.10.5432.2001".to_string()),
+        series_uid: Some("1.2.826.0.1.3680043.10.5432.2001.1".to_string()),
+        modality: None,
+        patient_id: None,
+        cohort_tag: None,
+        limit: None,
+        no_gzip: false,
+        json: true,
+    })
+    .await;
+    assert!(nii_report.ok, "expected nifti export success: {nii_report:?}");
+    assert_eq!(nii_report.format, "nii.gz");
+    assert_eq!(nii_report.rows_exported, 48);
+    let nii_bytes = std::fs::read(&nii_path).unwrap();
+    assert_eq!(&nii_bytes[..2], &[0x1f, 0x8b]);
+    let decoded = dicom_lance::nifti::decode_nifti_volume(&nii_bytes).unwrap();
+    assert_eq!(decoded.dims[2], 48);
+}
