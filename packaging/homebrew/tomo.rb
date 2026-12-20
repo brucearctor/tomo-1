@@ -7,22 +7,22 @@ class Tomo < Formula
   on_macos do
     on_arm do
       url "https://github.com/opentomo/tomo/releases/download/v#{version}/tomo-v#{version}-aarch64-apple-darwin.tar.gz"
-      sha256 "feabf65bf5059bfdb2f106eb60754983b46f664ed906fc85ac0e6bcfc20dbb94"
+      sha256 "c0501ddc2c009d8eea8d04f34af77406e07ff463f1c0b31c37388952c92d0123"
     end
     on_intel do
       url "https://github.com/opentomo/tomo/releases/download/v#{version}/tomo-v#{version}-x86_64-apple-darwin.tar.gz"
-      sha256 "b9aa099b0606c74651ceab54b74d6570c58c5c4141e45f68eb6e228377f9be02"
+      sha256 "59fd4bfdc7a0b007d49832b74ce3062075e4619169296ee988d156496f81d39f"
     end
   end
 
   on_linux do
     on_arm do
       url "https://github.com/opentomo/tomo/releases/download/v#{version}/tomo-v#{version}-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "f3f7f4bc2d03e325c4d83c37548213ce627728d0d96d56422a1de30a4de23d64"
+      sha256 "4a70fbac2a41624f43097738469ecb79fb96a35a5004a4eba25f0a1741cf1e91"
     end
     on_intel do
       url "https://github.com/opentomo/tomo/releases/download/v#{version}/tomo-v#{version}-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "c61e01cff1e3bae2568d21066f20cd458cd653812eb621fb088c0fb70d94c4b6"
+      sha256 "7627f1f6d1186e39963538a54a871a02fd2efa65853975e96026a27618bae0a2"
     end
   end
 
