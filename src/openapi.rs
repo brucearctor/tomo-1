@@ -83,6 +83,50 @@ pub fn build_openapi_spec() -> Value {
     );
     add_path(
         &mut paths,
+        "/api/gateway/peers",
+        json!({
+            "post": op(
+                "Register or update a durable runtime DIMSE or STOW-RS gateway peer",
+                "admin",
+                &["Gateway"],
+                Some(json!({
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["ae_title", "endpoint"],
+                                    "properties": {
+                                        "ae_title": { "type": "string" },
+                                        "endpoint": { "type": "string", "description": "host:port, tls://host:port[?sni=host], stow://..., or stows://..." }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                })),
+            )
+        }),
+    );
+    add_path(
+        &mut paths,
+        "/api/gateway/peers/{ae}",
+        json!({
+            "delete": op(
+                "Remove a durable runtime gateway peer (static CLI/env peers return 409 Conflict)",
+                "admin",
+                &["Gateway"],
+                Some(json!({
+                    "parameters": [
+                        { "name": "ae", "in": "path", "required": true, "schema": { "type": "string" } }
+                    ]
+                })),
+            )
+        }),
+    );
+    add_path(
+        &mut paths,
         "/api/gateway/peers/{ae}/test",
         json!({
             "post": op(

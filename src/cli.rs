@@ -1252,6 +1252,14 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some(set)
     };
 
+    let peer_registry = Arc::new(
+        crate::peers::GatewayPeerRegistry::new(
+            dimse_move_dests.clone(),
+            store.local_root_dir().map(|p| p.join("gateway_peers.json")),
+        )
+        .map_err(|e| format!("failed to initialize gateway peer registry: {e}"))?,
+    );
+
     let server_config = ServerConfig {
         api_token,
         read_tokens,
@@ -1272,6 +1280,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             .map(|set| set.iter().cloned().collect())
             .unwrap_or_default(),
         dimse_move_destinations: dimse_move_dests.clone(),
+        peer_registry: Some(Arc::clone(&peer_registry)),
         ingest_mode,
         audit_log_path,
         webhooks: webhooks_cfg,
@@ -1397,6 +1406,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             webhooks: Some(Arc::clone(&webhooks)),
             ingest_mode,
             spooler: active_spooler.clone(),
+            peer_registry: Some(Arc::clone(&peer_registry)),
             ..DimseConfig::default()
         };
         let d_audit = Arc::clone(&audit);

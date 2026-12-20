@@ -136,6 +136,7 @@ pub struct DimseConfig {
     pub webhooks: Option<Arc<crate::webhooks::WebhookDispatcher>>,
     pub ingest_mode: IngestMode,
     pub spooler: Option<Arc<StudySpooler>>,
+    pub peer_registry: Option<Arc<crate::peers::GatewayPeerRegistry>>,
 }
 
 impl Default for DimseConfig {
@@ -155,6 +156,7 @@ impl Default for DimseConfig {
             webhooks: None,
             ingest_mode: IngestMode::Lance,
             spooler: None,
+            peer_registry: None,
         }
     }
 }
@@ -2614,7 +2616,12 @@ async fn handle_c_move<W: AsyncWrite + Unpin>(
         .await;
     };
 
-    let Some(target_host_port) = config.move_destinations.get(&dest_ae).cloned() else {
+    let Some(target_host_port) = config
+        .peer_registry
+        .as_ref()
+        .and_then(|reg| reg.get(&dest_ae))
+        .or_else(|| config.move_destinations.get(&dest_ae).cloned())
+    else {
         metrics.record_dimse_command("c_move", "refused");
         audit_dimse_command(peer, calling_ae, "c_move", "refused", 0, false);
         audit.record(

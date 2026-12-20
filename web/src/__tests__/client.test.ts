@@ -21,6 +21,7 @@ import {
   createSeriesPresentationState,
   createWebhookTarget,
   deleteSeries,
+  deleteGatewayPeer,
   deleteSavedSqlQuery,
   deleteStudy,
   deleteWebhookTarget,
@@ -51,6 +52,7 @@ import {
   prefetchStudyPriors,
   previewDeidPolicy,
   reembedDatasets,
+  registerGatewayPeer,
   resetApiClientConfig,
   resolveApiOrigin,
   resolveApiUrl,
@@ -2247,6 +2249,69 @@ describe('DICOM Lance API helpers', () => {
     });
     await expect(testGatewayPeer('PACS_ARCHIVE')).rejects.toBeInstanceOf(ApiForbiddenError);
     await expect(flushGatewaySpool()).rejects.toBeInstanceOf(ApiForbiddenError);
+  });
+
+  it('POSTs /api/gateway/peers and DELETEs /api/gateway/peers/{ae} with error handling', async () => {
+    const calls: Array<{ url: string; method: string; body?: string }> = [];
+    configureApiClient({
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        calls.push({
+          url,
+          method,
+          body: typeof init?.body === 'string' ? init.body : undefined,
+        });
+        if (method === 'POST') {
+          return new Response(
+            JSON.stringify({
+              ae_title: 'AI_ROUTER',
+              protocol: 'stow_rs_tls',
+              endpoint: 'https://ai.example.org/dicomweb/studies',
+              tls_enabled: true,
+              supports_prefetch: false,
+              source: 'runtime',
+              removable: true,
+            }),
+            { status: 201, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify({ deleted: true, ae_title: 'AI_ROUTER' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      },
+    });
+
+    const created = await registerGatewayPeer(
+      'AI_ROUTER',
+      'stows://ai.example.org/dicomweb/studies',
+    );
+    expect(calls[0]).toEqual({
+      url: '/api/gateway/peers',
+      method: 'POST',
+      body: JSON.stringify({
+        ae_title: 'AI_ROUTER',
+        endpoint: 'stows://ai.example.org/dicomweb/studies',
+      }),
+    });
+    expect(created.removable).toBe(true);
+
+    const removed = await deleteGatewayPeer('AI_ROUTER');
+    expect(calls[1]).toEqual({
+      url: '/api/gateway/peers/AI_ROUTER',
+      method: 'DELETE',
+      body: undefined,
+    });
+    expect(removed.deleted).toBe(true);
+
+    configureApiClient({
+      fetchImpl: async () => new Response('forbidden', { status: 403 }),
+    });
+    await expect(registerGatewayPeer('X', '10.0.0.1:104')).rejects.toBeInstanceOf(
+      ApiForbiddenError,
+    );
+    await expect(deleteGatewayPeer('X')).rejects.toBeInstanceOf(ApiForbiddenError);
   });
 
   afterEach(() => {

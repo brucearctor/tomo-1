@@ -2570,6 +2570,49 @@ dialog.upload-dialog.sql-dialog {
   white-space: nowrap;
 }
 
+.gateway-remove-btn {
+  color: var(--danger-text);
+  border-color: var(--danger-text);
+}
+
+.gateway-peer-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0.5rem;
+  padding: 0.6rem;
+  border: 1px solid var(--border-color);
+  border-radius: 0.4rem;
+  background-color: var(--bg-elevated);
+}
+
+.gateway-peer-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  flex: 1 1 140px;
+}
+
+.gateway-peer-field-endpoint {
+  flex: 2 1 240px;
+}
+
+.gateway-peer-field label {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.gateway-peer-field input {
+  min-height: 28px;
+  padding: 0.25rem 0.5rem;
+  border: 1px solid var(--border-color);
+  border-radius: 0.35rem;
+  background-color: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 0.82rem;
+}
+
 .gateway-probe-badge {
   display: inline-block;
   padding: 0.12rem 0.45rem;

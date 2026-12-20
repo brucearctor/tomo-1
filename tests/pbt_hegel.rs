@@ -2833,6 +2833,8 @@ fn pbt_openapi_spec_and_route_rbac_invariants(tc: TestCase) {
         "/api/studies/{study}/series/{series}/archive.zip",
         "/api/studies/{study}/route",
         "/api/gateway/status",
+        "/api/gateway/peers",
+        "/api/gateway/peers/{ae}",
         "/api/gateway/peers/{ae}/test",
         "/api/gateway/spool/flush",
         "/dicomweb/studies",
@@ -2911,6 +2913,14 @@ fn pbt_openapi_spec_and_route_rbac_invariants(tc: TestCase) {
         Role::Read
     );
     assert_eq!(
+        required_role_for_request(&axum::http::Method::POST, "/api/gateway/peers"),
+        Role::Admin
+    );
+    assert_eq!(
+        required_role_for_request(&axum::http::Method::DELETE, "/api/gateway/peers/PACS_A"),
+        Role::Admin
+    );
+    assert_eq!(
         required_role_for_request(&axum::http::Method::POST, "/api/gateway/peers/PACS_A/test"),
         Role::Admin
     );
@@ -2919,6 +2929,11 @@ fn pbt_openapi_spec_and_route_rbac_invariants(tc: TestCase) {
         Role::Admin
     );
     assert_eq!(classify_http_route("/api/gateway/status"), "/api/gateway/status");
+    assert_eq!(classify_http_route("/api/gateway/peers"), "/api/gateway/peers");
+    assert_eq!(
+        classify_http_route("/api/gateway/peers/PACS_A"),
+        "/api/gateway/peers/{ae}"
+    );
     assert_eq!(
         classify_http_route("/api/gateway/peers/PACS_A/test"),
         "/api/gateway/peers/{ae}/test"

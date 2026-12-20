@@ -22,6 +22,7 @@ import {
   type DeidPreviewReport,
   type DeidProfile,
   deleteSeries,
+  deleteGatewayPeer,
   deleteSavedSqlQuery,
   deleteStudy,
   deleteWebhookTarget,
@@ -53,6 +54,7 @@ import {
   type PrefetchExecutionReport,
   previewDeidPolicy,
   reembedDatasets,
+  registerGatewayPeer,
   type RetentionReport,
   routeStudyToPacs,
   runLakehouseSql,
@@ -384,6 +386,10 @@ export function App() {
   >({});
   const [gatewayFlushing, setGatewayFlushing] = useState(false);
   const [gatewayActionStatus, setGatewayActionStatus] = useState<string | null>(null);
+  const [gatewayNewPeerAe, setGatewayNewPeerAe] = useState('');
+  const [gatewayNewPeerEndpoint, setGatewayNewPeerEndpoint] = useState('');
+  const [gatewayPeerSaving, setGatewayPeerSaving] = useState(false);
+  const [gatewayPeerDeleting, setGatewayPeerDeleting] = useState<Record<string, boolean>>({});
 
   const loadGatewayStatus = useCallback(async () => {
     setGatewayLoading(true);
@@ -445,6 +451,70 @@ export function App() {
         }
       } finally {
         setGatewayFlushing(false);
+      }
+    },
+    [loadGatewayStatus],
+  );
+
+  const handleRegisterGatewayPeer = useCallback(
+    async (e: FormEvent<HTMLFormElement>) => {
+      e.preventDefault();
+      const ae = gatewayNewPeerAe.trim();
+      const endpoint = gatewayNewPeerEndpoint.trim();
+      if (!ae || !endpoint) {
+        setGatewayError('AE title and endpoint URI are required.');
+        return;
+      }
+      setGatewayError(null);
+      setGatewayActionStatus(null);
+      setGatewayPeerSaving(true);
+      try {
+        const created = await registerGatewayPeer(ae, endpoint);
+        setGatewayNewPeerAe('');
+        setGatewayNewPeerEndpoint('');
+        setGatewayActionStatus(`Registered peer ${created.ae_title} (${created.protocol}).`);
+        await loadGatewayStatus();
+        void fetchStats()
+          .then(setStats)
+          .catch(() => undefined);
+      } catch (err) {
+        if (err instanceof ApiUnauthorizedError || err instanceof ApiForbiddenError) {
+          setGatewayError(err.message);
+        } else {
+          setGatewayError(err instanceof Error ? err.message : `Failed registering peer ${ae}.`);
+        }
+      } finally {
+        setGatewayPeerSaving(false);
+      }
+    },
+    [gatewayNewPeerAe, gatewayNewPeerEndpoint, loadGatewayStatus],
+  );
+
+  const handleDeleteGatewayPeer = useCallback(
+    async (aeTitle: string) => {
+      setGatewayError(null);
+      setGatewayActionStatus(null);
+      setGatewayPeerDeleting((prev) => ({ ...prev, [aeTitle]: true }));
+      try {
+        await deleteGatewayPeer(aeTitle);
+        setGatewayPeerResults((prev) => {
+          const next = { ...prev };
+          delete next[aeTitle];
+          return next;
+        });
+        setGatewayActionStatus(`Removed peer ${aeTitle}.`);
+        await loadGatewayStatus();
+        void fetchStats()
+          .then(setStats)
+          .catch(() => undefined);
+      } catch (err) {
+        if (err instanceof ApiUnauthorizedError || err instanceof ApiForbiddenError) {
+          setGatewayError(err.message);
+        } else {
+          setGatewayError(err instanceof Error ? err.message : `Failed removing peer ${aeTitle}.`);
+        }
+      } finally {
+        setGatewayPeerDeleting((prev) => ({ ...prev, [aeTitle]: false }));
       }
     },
     [loadGatewayStatus],
@@ -551,6 +621,15 @@ export function App() {
     let refreshTimer: number | null = null;
     void subscribeServerEvents(
       (ev) => {
+        if (ev.event === 'gateway.peers_updated') {
+          if (gatewayDialogRef.current?.open) {
+            void loadGatewayStatus();
+          }
+          void fetchStats()
+            .then(setStats)
+            .catch(() => undefined);
+          return;
+        }
         if (
           ev.event === 'study.ingested' ||
           ev.event === 'study.assembled' ||
@@ -6510,6 +6589,43 @@ export function App() {
                 </section>
 
                 <div className="gateway-section">
+                  <form
+                    className="gateway-peer-form"
+                    onSubmit={(e) => void handleRegisterGatewayPeer(e)}
+                    aria-label="Register runtime gateway peer"
+                  >
+                    <div className="gateway-peer-field">
+                      <label htmlFor="gateway-peer-ae">AE Title</label>
+                      <input
+                        id="gateway-peer-ae"
+                        type="text"
+                        value={gatewayNewPeerAe}
+                        onChange={(e) => setGatewayNewPeerAe(e.target.value)}
+                        placeholder="AI_ROUTER"
+                        maxLength={16}
+                        disabled={!canAdmin || gatewayPeerSaving}
+                      />
+                    </div>
+                    <div className="gateway-peer-field gateway-peer-field-endpoint">
+                      <label htmlFor="gateway-peer-endpoint">Endpoint URI</label>
+                      <input
+                        id="gateway-peer-endpoint"
+                        type="text"
+                        value={gatewayNewPeerEndpoint}
+                        onChange={(e) => setGatewayNewPeerEndpoint(e.target.value)}
+                        placeholder="host:port, tls://host:port, or stows://..."
+                        disabled={!canAdmin || gatewayPeerSaving}
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      className="btn btn-primary gateway-action-btn"
+                      disabled={!canAdmin || gatewayPeerSaving}
+                      title={!canAdmin ? 'Requires admin role' : 'Register durable runtime peer'}
+                    >
+                      {gatewayPeerSaving ? 'Saving...' : 'Add Peer'}
+                    </button>
+                  </form>
                   {gatewayStatus.peers.length === 0 ? (
                     <p className="study-meta">
                       No outbound DIMSE or STOW-RS peers configured (<code>--dimse-move-dest</code>).
@@ -6585,6 +6701,26 @@ export function App() {
                                           ? `Pass · ${probe.latency_ms}ms`
                                           : `Fail · ${probe.latency_ms}ms`}
                                       </span>
+                                    )}
+                                    {peer.removable && (
+                                      <button
+                                        type="button"
+                                        className="btn gateway-action-btn gateway-remove-btn"
+                                        disabled={
+                                          !canAdmin || Boolean(gatewayPeerDeleting[peer.ae_title])
+                                        }
+                                        title={
+                                          !canAdmin
+                                            ? 'Requires admin role'
+                                            : `Remove runtime peer ${peer.ae_title}`
+                                        }
+                                        aria-label={`Remove peer ${peer.ae_title}`}
+                                        onClick={() => void handleDeleteGatewayPeer(peer.ae_title)}
+                                      >
+                                        {gatewayPeerDeleting[peer.ae_title]
+                                          ? 'Removing...'
+                                          : 'Remove'}
+                                      </button>
                                     )}
                                   </div>
                                 </td>

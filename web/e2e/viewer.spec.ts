@@ -3056,6 +3056,34 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
   }) => {
     let gatewayFetches = 0;
     let spoolFlushed = false;
+    const peersList: Array<{
+      ae_title: string;
+      protocol: string;
+      endpoint: string;
+      tls_enabled: boolean;
+      supports_prefetch: boolean;
+      source: string;
+      removable: boolean;
+    }> = [
+      {
+        ae_title: 'PACS_ARCHIVE',
+        protocol: 'dimse_tls',
+        endpoint: 'tls://10.0.0.10:2762',
+        tls_enabled: true,
+        supports_prefetch: true,
+        source: 'config',
+        removable: false,
+      },
+      {
+        ae_title: 'CLOUD_STOW',
+        protocol: 'stow_rs_tls',
+        endpoint: 'https://lakehouse.example.org/dicomweb/studies',
+        tls_enabled: true,
+        supports_prefetch: false,
+        source: 'config',
+        removable: false,
+      },
+    ];
     await page.route('**/api/events*', (route) =>
       route.fulfill({
         status: 200,
@@ -3066,6 +3094,40 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
         body: 'event: connected\ndata: {"ok":true}\n\n',
       }),
     );
+
+    await page.route('**/api/gateway/peers', (route) => {
+      if (route.request().method() === 'POST') {
+        const created = {
+          ae_title: 'AI_ROUTER',
+          protocol: 'stow_rs_tls',
+          endpoint: 'https://ai.example.org/dicomweb/studies',
+          tls_enabled: true,
+          supports_prefetch: false,
+          source: 'runtime',
+          removable: true,
+        };
+        peersList.push(created);
+        return route.fulfill({
+          status: 201,
+          contentType: 'application/json',
+          body: JSON.stringify(created),
+        });
+      }
+      return route.continue();
+    });
+
+    await page.route('**/api/gateway/peers/AI_ROUTER', (route) => {
+      if (route.request().method() === 'DELETE') {
+        const idx = peersList.findIndex((p) => p.ae_title === 'AI_ROUTER');
+        if (idx >= 0) peersList.splice(idx, 1);
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ deleted: true, ae_title: 'AI_ROUTER' }),
+        });
+      }
+      return route.continue();
+    });
 
     await page.route('**/api/gateway/peers/PACS_ARCHIVE/test', (route) =>
       route.fulfill({
@@ -3133,22 +3195,7 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
           prefetch_lookback_days: 365,
           prefetch_match_modality: true,
           prefetch_match_body_part: true,
-          peers: [
-            {
-              ae_title: 'PACS_ARCHIVE',
-              protocol: 'dimse_tls',
-              endpoint: 'tls://10.0.0.10:2762',
-              tls_enabled: true,
-              supports_prefetch: true,
-            },
-            {
-              ae_title: 'CLOUD_STOW',
-              protocol: 'stow_rs_tls',
-              endpoint: 'https://lakehouse.example.org/dicomweb/studies',
-              tls_enabled: true,
-              supports_prefetch: false,
-            },
-          ],
+          peers: peersList,
           spool: {
             enabled: true,
             ingest_mode: 'both',
@@ -3227,11 +3274,24 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
     await gwDialog.getByRole('button', { name: 'Test peer PACS_ARCHIVE' }).click();
     await expect(gwDialog.getByText('Pass · 14ms')).toBeVisible();
 
+    // Runtime peer registration + removal + Axe WCAG 2.2 AA check
+    await gwDialog.locator('#gateway-peer-ae').fill('AI_ROUTER');
+    await gwDialog
+      .locator('#gateway-peer-endpoint')
+      .fill('stows://ai.example.org/dicomweb/studies');
+    await gwDialog.getByRole('button', { name: 'Add Peer' }).click();
+    await expect(gwDialog.getByText('AI_ROUTER', { exact: true })).toBeVisible();
+    await expect(gwDialog.getByRole('button', { name: 'Remove peer AI_ROUTER' })).toBeVisible();
+
     const gwA11yProbe = await new AxeBuilder({ page })
       .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
       .options({ rules: { 'target-size': { enabled: true } } })
       .analyze();
     expect(gwA11yProbe.violations).toEqual([]);
+
+    await gwDialog.getByRole('button', { name: 'Remove peer AI_ROUTER' }).click();
+    await expect(gwDialog.getByText('Removed peer AI_ROUTER.')).toBeVisible();
+    await expect(gwDialog.getByRole('button', { name: 'Remove peer AI_ROUTER' })).toBeHidden();
 
     // Admin Flush All action + WCAG 2.2 AA check after inflight table clears
     await gwDialog.getByRole('button', { name: 'Flush All' }).click();

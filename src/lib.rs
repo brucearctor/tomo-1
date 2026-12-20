@@ -18,6 +18,7 @@ pub mod nifti;
 pub mod onnx_embed;
 pub mod openapi;
 pub mod part10;
+pub mod peers;
 pub mod phantom;
 pub mod prefetch;
 pub mod qido;

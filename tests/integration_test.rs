@@ -12473,3 +12473,315 @@ async fn test_gateway_control_plane_peer_echo_stow_probe_and_spool_flush() {
     let _ = stow_handle.await;
     spooler.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn test_gateway_runtime_peer_registry_crud_persistence_and_routing() {
+    let tmp = TempDir::new().unwrap();
+    let lance_dir = tmp.path().join("lance");
+    let scp_lance_dir = tmp.path().join("scp-lance");
+    let peers_path = tmp.path().join("gateway_peers.json");
+
+    // 1. Local DIMSE SCP for dynamic peer registration + live C-ECHO probe
+    let scp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let scp_addr = scp_listener.local_addr().unwrap();
+    let (scp_tx, scp_rx) = tokio::sync::watch::channel(false);
+    let scp_handle = tokio::spawn(dicom_lance::dimse::serve_dimse_scp_with_shutdown(
+        scp_listener,
+        Arc::new(DicomLanceStore::new(&scp_lance_dir)),
+        DimseConfig {
+            ae_title: "DYN_SCP".to_string(),
+            strict_ae_title: true,
+            ..DimseConfig::default()
+        },
+        Arc::new(AppMetrics::new()),
+        scp_rx,
+    ));
+
+    // 2. Local STOW-RS mock replying 204 No Content to OPTIONS
+    let stow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stow_addr = stow_listener.local_addr().unwrap();
+    let stow_app = axum::Router::new().route(
+        "/dicomweb/studies",
+        axum::routing::options(|| async { StatusCode::NO_CONTENT }),
+    );
+    let (stow_tx, stow_rx) = tokio::sync::oneshot::channel::<()>();
+    let stow_handle = tokio::spawn(async move {
+        let _ = axum::serve(stow_listener, stow_app)
+            .with_graceful_shutdown(async {
+                let _ = stow_rx.await;
+            })
+            .await;
+    });
+
+    let mut static_peers = std::collections::BTreeMap::new();
+    static_peers.insert("STATIC_PACS".to_string(), "10.0.0.99:104".to_string());
+    let peer_registry = Arc::new(
+        dicom_lance::peers::GatewayPeerRegistry::new(
+            static_peers.clone(),
+            Some(peers_path.clone()),
+        )
+        .unwrap(),
+    );
+
+    let cfg = ServerConfig {
+        read_tokens: vec!["tok-read".to_string()],
+        annotate_tokens: vec!["tok-annotate".to_string()],
+        admin_tokens: vec!["tok-admin".to_string()],
+        dimse_ae_title: Some("TOMO_GW".to_string()),
+        dimse_port: Some(11112),
+        dimse_move_destinations: static_peers.clone(),
+        peer_registry: Some(Arc::clone(&peer_registry)),
+        ..ServerConfig::default()
+    };
+
+    let store = Arc::new(DicomLanceStore::new(&lance_dir));
+    let metrics = Arc::new(AppMetrics::new());
+    let app = dicom_lance::api::build_router_with_gateway_services(
+        store,
+        None,
+        cfg,
+        metrics,
+        Arc::new(dicom_lance::jobs::JobManager::new()),
+        Arc::new(dicom_lance::audit::AuditSink::noop()),
+        Arc::new(dicom_lance::webhooks::WebhookDispatcher::new(
+            Vec::new(),
+            Arc::new(AppMetrics::new()),
+        )),
+        None,
+    );
+
+    // RBAC: Read and Annotate get 403 on POST/DELETE
+    for tok in ["tok-read", "tok-annotate"] {
+        let r_post = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/gateway/peers")
+                    .header("Authorization", format!("Bearer {tok}"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "ae_title": "DYN_SCP",
+                            "endpoint": scp_addr.to_string()
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_post.status(), StatusCode::FORBIDDEN);
+
+        let r_del = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/gateway/peers/DYN_SCP")
+                    .header("Authorization", format!("Bearer {tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_del.status(), StatusCode::FORBIDDEN);
+    }
+
+    // Admin registers DYN_SCP and DYN_STOW (credentials must be redacted)
+    let reg_scp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/gateway/peers")
+                .header("Authorization", "Bearer tok-admin")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "ae_title": "DYN_SCP",
+                        "endpoint": scp_addr.to_string()
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reg_scp.status(), StatusCode::CREATED);
+    let reg_scp_json: serde_json::Value =
+        serde_json::from_slice(&reg_scp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(reg_scp_json["ae_title"], "DYN_SCP");
+    assert_eq!(reg_scp_json["source"], "runtime");
+    assert_eq!(reg_scp_json["removable"], true);
+
+    let reg_stow = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/gateway/peers")
+                .header("Authorization", "Bearer tok-admin")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "ae_title": "DYN_STOW",
+                        "endpoint": format!("stow://user:secret@{stow_addr}/dicomweb/studies")
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reg_stow.status(), StatusCode::CREATED);
+    let reg_stow_body =
+        String::from_utf8(reg_stow.into_body().collect().await.unwrap().to_bytes().to_vec())
+            .unwrap();
+    assert!(!reg_stow_body.contains("secret") && !reg_stow_body.contains("user:"));
+
+    // /api/stats and /api/gateway/status include dynamic peers
+    let stats_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/stats")
+                .header("Authorization", "Bearer tok-read")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let stats_json: serde_json::Value =
+        serde_json::from_slice(&stats_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        stats_json["dimse_move_destinations"],
+        serde_json::json!(["DYN_SCP", "DYN_STOW", "STATIC_PACS"])
+    );
+
+    let status_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/gateway/status")
+                .header("Authorization", "Bearer tok-read")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status_json: serde_json::Value =
+        serde_json::from_slice(&status_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(status_json["peers"].as_array().unwrap().len(), 3);
+
+    // Live probes succeed against newly registered peers
+    let echo_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/gateway/peers/DYN_SCP/test")
+                .header("Authorization", "Bearer tok-admin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let echo_json: serde_json::Value =
+        serde_json::from_slice(&echo_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(echo_json["ok"], true);
+    assert_eq!(echo_json["dimse_status"], 0);
+
+    let stow_probe = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/gateway/peers/DYN_STOW/test")
+                .header("Authorization", "Bearer tok-admin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let stow_probe_body = String::from_utf8(
+        stow_probe
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!stow_probe_body.contains("secret"));
+    let stow_probe_json: serde_json::Value = serde_json::from_str(&stow_probe_body).unwrap();
+    assert_eq!(stow_probe_json["ok"], true);
+    assert_eq!(stow_probe_json["http_status"], 204);
+
+    // Static peer cannot be overwritten or deleted (409 Conflict)
+    let conflict_post = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/gateway/peers")
+                .header("Authorization", "Bearer tok-admin")
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "ae_title": "STATIC_PACS",
+                        "endpoint": "10.0.0.1:104"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflict_post.status(), StatusCode::CONFLICT);
+
+    let conflict_del = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/gateway/peers/STATIC_PACS")
+                .header("Authorization", "Bearer tok-admin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflict_del.status(), StatusCode::CONFLICT);
+
+    // Fresh registry reloads persisted runtime peers from disk
+    let reloaded =
+        dicom_lance::peers::GatewayPeerRegistry::new(static_peers.clone(), Some(peers_path.clone()))
+            .unwrap();
+    assert!(reloaded.get("DYN_SCP").is_some());
+    assert!(reloaded.get("DYN_STOW").is_some());
+
+    // Delete removes runtime peer from memory and disk
+    let del_res = app
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/gateway/peers/DYN_SCP")
+                .header("Authorization", "Bearer tok-admin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_res.status(), StatusCode::OK);
+    let reloaded_after =
+        dicom_lance::peers::GatewayPeerRegistry::new(static_peers, Some(peers_path)).unwrap();
+    assert!(reloaded_after.get("DYN_SCP").is_none());
+    assert!(reloaded_after.get("DYN_STOW").is_some());
+
+    let _ = scp_tx.send(true);
+    let _ = stow_tx.send(());
+    let _ = scp_handle.await;
+    let _ = stow_handle.await;
+}

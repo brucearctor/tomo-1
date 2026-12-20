@@ -2236,6 +2236,8 @@ export interface GatewayPeerStatus {
   endpoint: string;
   tls_enabled: boolean;
   supports_prefetch: boolean;
+  source?: 'config' | 'runtime' | string;
+  removable?: boolean;
 }
 
 export interface SpoolInflightStudySnapshot {
@@ -2338,6 +2340,39 @@ export interface GatewaySpoolFlushResponse {
   flushed_studies: number;
   total_sops: number;
   assembled: SpoolRecentAssembly[];
+}
+
+export async function registerGatewayPeer(
+  aeTitle: string,
+  endpoint: string,
+): Promise<GatewayPeerStatus> {
+  const res = await apiFetch('/api/gateway/peers', {
+    method: 'POST',
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ ae_title: aeTitle, endpoint }),
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`Failed registering peer ${aeTitle} (${res.status}): ${body}`);
+  }
+  return (await res.json()) as GatewayPeerStatus;
+}
+
+export async function deleteGatewayPeer(
+  aeTitle: string,
+): Promise<{ deleted: boolean; ae_title: string }> {
+  const res = await apiFetch(`/api/gateway/peers/${encodeURIComponent(aeTitle)}`, {
+    method: 'DELETE',
+    headers: { Accept: 'application/json' },
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`Failed removing peer ${aeTitle} (${res.status}): ${body}`);
+  }
+  return (await res.json()) as { deleted: boolean; ae_title: string };
 }
 
 export async function testGatewayPeer(aeTitle: string): Promise<GatewayPeerTestResponse> {

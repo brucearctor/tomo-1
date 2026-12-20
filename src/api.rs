@@ -118,7 +118,7 @@ use crate::webhooks::{WebhookDispatcher, WebhookError, WebhookTargetConfig};
 const WADO_BOUNDARY: &str = "dicom-lance-boundary";
 const WADO_STREAM_CHUNK_FRAMES: usize = 8;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub api_token: Option<String>,
     pub read_tokens: Vec<String>,
@@ -136,6 +136,7 @@ pub struct ServerConfig {
     pub dimse_outbound_tls: Option<crate::dimse::DimseOutboundTlsConfig>,
     pub dimse_allowed_calling_aes: Vec<String>,
     pub dimse_move_destinations: BTreeMap<String, String>,
+    pub peer_registry: Option<Arc<crate::peers::GatewayPeerRegistry>>,
     pub ingest_mode: crate::spool::IngestMode,
     pub audit_log_path: Option<PathBuf>,
     pub webhooks: Vec<WebhookTargetConfig>,
@@ -184,6 +185,7 @@ impl Default for ServerConfig {
             dimse_outbound_tls: None,
             dimse_allowed_calling_aes: Vec::new(),
             dimse_move_destinations: BTreeMap::new(),
+            peer_registry: None,
             ingest_mode: crate::spool::IngestMode::Lance,
             audit_log_path: None,
             webhooks: Vec::new(),
@@ -210,6 +212,7 @@ pub struct AppState {
     pub saved_sql: Arc<SavedSqlStore>,
     pub prefetched_study_uids: Arc<std::sync::RwLock<BTreeSet<String>>>,
     pub spooler: Option<Arc<crate::spool::StudySpooler>>,
+    pub peers: Arc<crate::peers::GatewayPeerRegistry>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -252,6 +255,17 @@ impl From<WebhookError> for ApiError {
             WebhookError::InvalidConfig(msg) => Self::BadRequest(msg),
             WebhookError::NotFound(msg) => Self::NotFound(msg),
             WebhookError::TooManyTargets => Self::BadRequest(err.to_string()),
+        }
+    }
+}
+
+impl From<crate::peers::GatewayPeerError> for ApiError {
+    fn from(err: crate::peers::GatewayPeerError) -> Self {
+        match err {
+            crate::peers::GatewayPeerError::Invalid(msg) => Self::BadRequest(msg),
+            crate::peers::GatewayPeerError::Conflict(msg) => Self::Conflict(msg),
+            crate::peers::GatewayPeerError::NotFound(msg) => Self::NotFound(msg),
+            crate::peers::GatewayPeerError::TooManyPeers => Self::BadRequest(err.to_string()),
         }
     }
 }
@@ -779,6 +793,15 @@ pub fn build_router_with_gateway_services(
         SavedSqlStore::new(saved_sql_path)
             .unwrap_or_else(|e| panic!("failed to initialize saved SQL store: {e}")),
     );
+    let peers = config_arc.peer_registry.clone().unwrap_or_else(|| {
+        Arc::new(
+            crate::peers::GatewayPeerRegistry::new(
+                config_arc.dimse_move_destinations.clone(),
+                None,
+            )
+            .expect("in-memory GatewayPeerRegistry never fails initialization"),
+        )
+    });
     let state = AppState {
         store,
         config: config_arc,
@@ -792,6 +815,7 @@ pub fn build_router_with_gateway_services(
         saved_sql,
         prefetched_study_uids: Arc::new(std::sync::RwLock::new(BTreeSet::new())),
         spooler,
+        peers,
     };
 
     let protected_router = Router::new()
@@ -800,6 +824,8 @@ pub fn build_router_with_gateway_services(
         .route("/api/openapi.json", get(get_openapi))
         .route("/api/stats", get(get_stats))
         .route("/api/gateway/status", get(get_gateway_status))
+        .route("/api/gateway/peers", post(register_gateway_peer))
+        .route("/api/gateway/peers/{ae}", delete(delete_gateway_peer))
         .route("/api/gateway/peers/{ae}/test", post(test_gateway_peer))
         .route("/api/gateway/spool/flush", post(flush_gateway_spool))
         .route("/api/audit", get(get_audit))
@@ -1159,6 +1185,7 @@ fn build_api_stats_response(
     role: Role,
     webhooks_configured: usize,
     ups_open_workitems: usize,
+    move_destination_aes: Vec<String>,
 ) -> ApiStatsResponse {
     ApiStatsResponse {
         stats,
@@ -1175,7 +1202,7 @@ fn build_api_stats_response(
         dimse_port: cfg.dimse_port,
         dimse_tls_enabled: cfg.dimse_tls_enabled,
         dimse_outbound_tls_enabled: cfg.dimse_outbound_tls.is_some(),
-        dimse_move_destinations: cfg.dimse_move_destinations.keys().cloned().collect(),
+        dimse_move_destinations: move_destination_aes,
         webhooks_configured,
         ups_auto_enqueue: cfg.ups_auto_enqueue,
         ups_open_workitems,
@@ -1199,6 +1226,8 @@ pub struct GatewayPeerStatus {
     pub endpoint: String,
     pub tls_enabled: bool,
     pub supports_prefetch: bool,
+    pub source: String,
+    pub removable: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1228,8 +1257,14 @@ fn classify_gateway_peer(
     ae_title: &str,
     target: &str,
     global_outbound_tls: bool,
+    is_runtime: bool,
 ) -> GatewayPeerStatus {
     let trimmed = target.trim();
+    let (source, removable) = if is_runtime {
+        ("runtime".to_string(), true)
+    } else {
+        ("config".to_string(), false)
+    };
     if crate::stow_client::is_stow_destination_uri(trimmed) {
         if let Ok(parsed_target) = crate::stow_client::parse_stow_destination_uri(trimmed) {
             let mut sanitized = parsed_target.http_url.clone();
@@ -1250,6 +1285,8 @@ fn classify_gateway_peer(
                 endpoint: sanitized,
                 tls_enabled,
                 supports_prefetch: false,
+                source,
+                removable,
             };
         }
     }
@@ -1266,16 +1303,21 @@ fn classify_gateway_peer(
         endpoint: trimmed.to_string(),
         tls_enabled,
         supports_prefetch: true,
+        source,
+        removable,
     }
 }
 
 async fn get_gateway_status(State(state): State<AppState>) -> Json<GatewayStatusResponse> {
     let cfg = &state.config;
     let global_outbound_tls = cfg.dimse_outbound_tls.is_some();
-    let peers: Vec<GatewayPeerStatus> = cfg
-        .dimse_move_destinations
-        .iter()
-        .map(|(ae, target)| classify_gateway_peer(ae, target, global_outbound_tls))
+    let peers: Vec<GatewayPeerStatus> = state
+        .peers
+        .list_all()
+        .into_iter()
+        .map(|(ae, target, is_runtime)| {
+            classify_gateway_peer(&ae, &target, global_outbound_tls, is_runtime)
+        })
         .collect();
     let spool = match &state.spooler {
         Some(spooler) => spooler.status_snapshot().await,
@@ -1333,6 +1375,73 @@ pub struct GatewaySpoolFlushResponse {
     pub assembled: Vec<crate::spool::SpoolRecentAssembly>,
 }
 
+#[derive(Debug, Deserialize)]
+struct RegisterGatewayPeerRequest {
+    ae_title: String,
+    endpoint: String,
+}
+
+async fn register_gateway_peer(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    Json(req): Json<RegisterGatewayPeerRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let (clean_ae, stored_spec) = state.peers.upsert_runtime(&req.ae_title, &req.endpoint)?;
+    let status = classify_gateway_peer(
+        &clean_ae,
+        &stored_spec,
+        state.config.dimse_outbound_tls.is_some(),
+        true,
+    );
+    state.events.publish(
+        "gateway.peers_updated",
+        serde_json::json!({
+            "action": "registered",
+            "ae_title": status.ae_title,
+            "protocol": status.protocol,
+        }),
+    );
+    state.audit.record(
+        "gateway_peer_registered",
+        "ok",
+        auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "ae_title": status.ae_title,
+            "protocol": status.protocol,
+            "endpoint": status.endpoint,
+            "tls_enabled": status.tls_enabled,
+        }),
+    );
+    Ok((StatusCode::CREATED, Json(status)))
+}
+
+async fn delete_gateway_peer(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    AxumPath(ae): AxumPath<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let clean_ae = state.peers.remove_runtime(&ae)?;
+    state.events.publish(
+        "gateway.peers_updated",
+        serde_json::json!({
+            "action": "deleted",
+            "ae_title": clean_ae,
+        }),
+    );
+    state.audit.record(
+        "gateway_peer_deleted",
+        "ok",
+        auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "ae_title": clean_ae,
+        }),
+    );
+    Ok(Json(serde_json::json!({
+        "deleted": true,
+        "ae_title": clean_ae,
+    })))
+}
+
 async fn test_gateway_peer(
     State(state): State<AppState>,
     auth_ext: Option<Extension<AuthContext>>,
@@ -1341,7 +1450,7 @@ async fn test_gateway_peer(
     const PEER_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
     let ae_clean = ae.trim().to_string();
-    let Some(target_spec) = state.config.dimse_move_destinations.get(&ae_clean).cloned() else {
+    let Some(target_spec) = state.peers.get(&ae_clean) else {
         return Err(ApiError::NotFound(format!(
             "unknown gateway peer AE: {ae_clean}"
         )));
@@ -1351,6 +1460,7 @@ async fn test_gateway_peer(
         &ae_clean,
         &target_spec,
         state.config.dimse_outbound_tls.is_some(),
+        false,
     );
     let started = std::time::Instant::now();
     let (ok, dimse_status, http_status, detail) =
@@ -1578,6 +1688,7 @@ async fn get_stats(
         role,
         state.webhooks.configured_count(),
         state.worklist.open_count(),
+        state.peers.list_ae_titles(),
     )))
 }
 
@@ -1938,6 +2049,7 @@ async fn invalidate_cache(
         role,
         state.webhooks.configured_count(),
         state.worklist.open_count(),
+        state.peers.list_ae_titles(),
     )))
 }
 
@@ -2308,8 +2420,7 @@ async fn route_study_to_pacs(
             http_url: parsed_stow.http_url,
         }
     } else if !dest_ae_raw.is_empty() {
-        let Some(dest_target_str) = state.config.dimse_move_destinations.get(&dest_ae_raw).cloned()
-        else {
+        let Some(dest_target_str) = state.peers.get(&dest_ae_raw) else {
             return Err(ApiError::BadRequest(format!(
                 "unknown or unconfigured move destination AE: {dest_ae_raw}"
             )));
@@ -2584,8 +2695,7 @@ async fn run_prefetch_for_study(
         })?
         .to_string();
 
-    let Some(source_dest_spec) = state.config.dimse_move_destinations.get(&source_ae).cloned()
-    else {
+    let Some(source_dest_spec) = state.peers.get(&source_ae) else {
         return Err(ApiError::BadRequest(format!(
             "unknown or unconfigured prefetch source AE: {source_ae}"
         )));
