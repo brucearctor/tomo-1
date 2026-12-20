@@ -12999,3 +12999,182 @@ async fn test_cli_send_subcommand_dimse_and_stow_rs_end_to_end() {
     let _ = scp_handle.await;
     let _ = http_handle.await;
 }
+
+#[test]
+fn test_cli_deid_offline_ps315_deterministic_and_phi_free() {
+    fn collect_rel_dcm_files(base: &std::path::Path, cur: &std::path::Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(cur).unwrap() {
+            let p = entry.unwrap().path();
+            if p.is_dir() {
+                collect_rel_dcm_files(base, &p, out);
+            } else if p.extension().and_then(|e| e.to_str()) == Some("dcm") {
+                out.push(
+                    p.strip_prefix(base)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let phantom_dir = tmp.path().join("phantoms");
+    let generated = generate_phantom_dicom_files(&phantom_dir).unwrap();
+    assert!(generated.len() >= 3);
+
+    // Deliberately place PHI-like tokens in the input path to verify output path isolation
+    let raw_dir = tmp.path().join("raw/DOE_JOHN_MRN999");
+    std::fs::create_dir_all(&raw_dir).unwrap();
+    let mut orig_meta: Vec<(String, String, String, String)> = Vec::new();
+    for (idx, src) in generated.iter().take(3).enumerate() {
+        let dst = raw_dir.join(format!("DOE_JOHN_{idx}.dcm"));
+        std::fs::copy(src, &dst).unwrap();
+        let bytes = std::fs::read(&dst).unwrap();
+        let obj = dicom_object::from_reader(std::io::Cursor::new(&bytes)).unwrap();
+        let pname = obj
+            .element(dicom_dictionary_std::tags::PATIENT_NAME)
+            .ok()
+            .and_then(|e| e.to_str().ok())
+            .map(|s| s.into_owned())
+            .unwrap_or_default();
+        let study_uid = obj
+            .element(dicom_dictionary_std::tags::STUDY_INSTANCE_UID)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .into_owned();
+        let series_uid = obj
+            .element(dicom_dictionary_std::tags::SERIES_INSTANCE_UID)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .into_owned();
+        let sop_uid = obj
+            .element(dicom_dictionary_std::tags::SOP_INSTANCE_UID)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .into_owned();
+        orig_meta.push((pname, study_uid, series_uid, sop_uid));
+    }
+
+    let out_dir_a = tmp.path().join("deid-out-a");
+    let out_dir_b = tmp.path().join("deid-out-b");
+    let out_dir_c = tmp.path().join("deid-out-c");
+
+    // 1. Run offline de-identification with explicit clinical salt
+    let report_a = dicom_lance::cli::run_deid_offline(&dicom_lance::cli::DeidCliOptions {
+        paths: vec![raw_dir.clone()],
+        output_dir: Some(out_dir_a.clone()),
+        profile: dicom_lance::deid::DeidProfile::RetainLongitudinalDates,
+        policy_path: None,
+        salt: Some("test-clinical-salt-v22".to_string()),
+        uid_root: None,
+        allow_default_salt: false,
+        dry_run: false,
+        json: true,
+    });
+    assert!(report_a.ok, "expected deid success: {report_a:?}");
+    assert_eq!(report_a.files_discovered, 3);
+    assert_eq!(report_a.files_processed, 3);
+    assert_eq!(report_a.files_failed, 0);
+    assert!(report_a.bytes_written > 0);
+    assert!(!report_a.uses_default_salt);
+
+    let report_json = serde_json::to_string(&report_a).unwrap();
+    assert!(!report_json.contains("test-clinical-salt-v22"));
+    assert!(!report_json.contains("DOE_JOHN"));
+    assert!(!report_json.contains("PHANTOM"));
+
+    let mut rel_a = Vec::new();
+    collect_rel_dcm_files(&out_dir_a, &out_dir_a, &mut rel_a);
+    rel_a.sort();
+    assert_eq!(rel_a.len(), 3);
+
+    for rel in &rel_a {
+        assert!(!rel.contains("DOE_JOHN"));
+        assert!(!rel.contains("MRN999"));
+        let bytes = std::fs::read(out_dir_a.join(rel)).unwrap();
+        assert_eq!(&bytes[128..132], b"DICM");
+
+        let obj = dicom_object::from_reader(std::io::Cursor::new(&bytes)).unwrap();
+        let removed = obj
+            .element(dicom_dictionary_std::tags::PATIENT_IDENTITY_REMOVED)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_eq!(removed.trim(), "YES");
+
+        let pname = obj
+            .element(dicom_dictionary_std::tags::PATIENT_NAME)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .into_owned();
+        assert!(pname.starts_with("ANON^"), "unexpected PatientName: {pname}");
+        assert!(orig_meta.iter().all(|(op, _, _, _)| op != &pname));
+
+        let study_uid = obj
+            .element(dicom_dictionary_std::tags::STUDY_INSTANCE_UID)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .into_owned();
+        let series_uid = obj
+            .element(dicom_dictionary_std::tags::SERIES_INSTANCE_UID)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .into_owned();
+        let sop_uid = obj
+            .element(dicom_dictionary_std::tags::SOP_INSTANCE_UID)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .into_owned();
+        assert!(study_uid.starts_with("2.25."));
+        assert!(series_uid.starts_with("2.25."));
+        assert!(sop_uid.starts_with("2.25."));
+        assert!(orig_meta.iter().all(|(_, os, _, _)| os != &study_uid));
+        assert!(orig_meta.iter().all(|(_, _, osr, _)| osr != &series_uid));
+        assert!(orig_meta.iter().all(|(_, _, _, osp)| osp != &sop_uid));
+        assert_eq!(obj.meta().media_storage_sop_instance_uid().trim(), sop_uid);
+    }
+
+    // 2. Same salt produces identical deterministic relative paths
+    let report_b = dicom_lance::cli::run_deid_offline(&dicom_lance::cli::DeidCliOptions {
+        paths: vec![raw_dir.clone()],
+        output_dir: Some(out_dir_b.clone()),
+        profile: dicom_lance::deid::DeidProfile::RetainLongitudinalDates,
+        policy_path: None,
+        salt: Some("test-clinical-salt-v22".to_string()),
+        uid_root: None,
+        allow_default_salt: false,
+        dry_run: false,
+        json: true,
+    });
+    assert!(report_b.ok);
+    let mut rel_b = Vec::new();
+    collect_rel_dcm_files(&out_dir_b, &out_dir_b, &mut rel_b);
+    rel_b.sort();
+    assert_eq!(rel_a, rel_b);
+
+    // 3. Different salt produces different remapped UID paths
+    let report_c = dicom_lance::cli::run_deid_offline(&dicom_lance::cli::DeidCliOptions {
+        paths: vec![raw_dir],
+        output_dir: Some(out_dir_c.clone()),
+        profile: dicom_lance::deid::DeidProfile::RetainLongitudinalDates,
+        policy_path: None,
+        salt: Some("different-clinical-salt-v22".to_string()),
+        uid_root: None,
+        allow_default_salt: false,
+        dry_run: false,
+        json: true,
+    });
+    assert!(report_c.ok);
+    let mut rel_c = Vec::new();
+    collect_rel_dcm_files(&out_dir_c, &out_dir_c, &mut rel_c);
+    rel_c.sort();
+    assert_ne!(rel_a, rel_c);
+}

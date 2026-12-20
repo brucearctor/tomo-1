@@ -108,6 +108,7 @@ brew install ./packaging/homebrew/tomo.rb
 tomo doctor --data-dir ./data --json
 tomo echo 127.0.0.1:11112 --called-ae DICOMLANCE --json
 tomo send 127.0.0.1:11112 ./study-dir --called-ae DICOMLANCE --json
+DEID_SALT="<secret>" tomo deid ./study-dir --output ./study-deid --profile retain_longitudinal_dates --json
 
 # Or start HTTP (:8090) + DIMSE SCP (:11112) with persistent storage via Docker Compose
 docker compose up -d

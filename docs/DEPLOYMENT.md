@@ -175,11 +175,15 @@ docker build -t dicom-lance:0.21.0 .
 
 The container image provides both `/usr/local/bin/dicom-lance` and `/usr/local/bin/tomo` (symlinked aliases), so either CLI name works seamlessly.
 
-### Offline Diagnostics & DICOM Transfer CLI (`tomo doctor`, `tomo echo`, `tomo send`)
+### Offline Diagnostics, De-Identification & DICOM Transfer CLI (`tomo doctor`, `tomo deid`, `tomo echo`, `tomo send`)
 
 ```bash
 # Strictly read-only inspection of Lance v2.2 datasets, SHA-256 audit hash-chain, spool WAL, and runtime JSON stores
 tomo doctor --data-dir /data --audit-log /data/audit.ndjson --json
+
+# Offline HIPAA / DICOM PS3.15 de-identification into a PHI-free remapped UID hierarchy (fail-closed salt guard)
+DEID_SALT="<secret>" tomo deid ./study-dir --output ./study-deid --profile retain_longitudinal_dates --json
+tomo deid ./study-dir --dry-run --allow-default-salt --json
 
 # Standalone DICOM C-ECHO verification probe (supports plain TCP, tls://host:port[?sni=...], and mTLS)
 tomo echo 127.0.0.1:11112 --calling-ae TOMO_ECHO --called-ae DICOMLANCE --json
