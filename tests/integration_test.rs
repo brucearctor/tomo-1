@@ -13178,3 +13178,99 @@ fn test_cli_deid_offline_ps315_deterministic_and_phi_free() {
     rel_c.sort();
     assert_ne!(rel_a, rel_c);
 }
+
+#[tokio::test]
+async fn test_cli_find_subcommand_study_series_and_redact_phi_end_to_end() {
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(DicomLanceStore::new(tmp.path().join("find-lance")));
+    seed_phantoms_into_store(&store).await.unwrap();
+
+    let scp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let scp_addr = scp_listener.local_addr().unwrap();
+    let (scp_tx, scp_rx) = tokio::sync::watch::channel(false);
+    let scp_handle = tokio::spawn(dicom_lance::dimse::serve_dimse_scp_with_shutdown(
+        scp_listener,
+        store,
+        DimseConfig {
+            ae_title: "FIND_SCP".to_string(),
+            strict_ae_title: true,
+            ..DimseConfig::default()
+        },
+        Arc::new(AppMetrics::new()),
+        scp_rx,
+    ));
+
+    let base_opts = |level: dicom_lance::cli::FindLevel| dicom_lance::cli::FindOptions {
+        target: scp_addr.to_string(),
+        calling_ae: "TOMO_FIND".to_string(),
+        called_ae: "FIND_SCP".to_string(),
+        level,
+        patient_id: None,
+        patient_name: None,
+        accession_number: None,
+        study_uid: None,
+        series_uid: None,
+        sop_uid: None,
+        study_date: None,
+        modality: None,
+        study_description: None,
+        series_description: None,
+        body_part: None,
+        ca_cert_path: None,
+        client_cert_path: None,
+        client_key_path: None,
+        timeout_secs: 15,
+        limit: None,
+        redact_phi: false,
+        json: true,
+    };
+
+    // 1. STUDY query filtered by CT
+    let mut ct_opts = base_opts(dicom_lance::cli::FindLevel::Study);
+    ct_opts.modality = Some("CT".to_string());
+    let ct_report = dicom_lance::cli::run_find_query(&ct_opts).await;
+    assert!(ct_report.ok, "expected CT C-FIND success: {ct_report:?}");
+    assert_eq!(ct_report.total_matches, 1);
+    assert_eq!(ct_report.returned_matches, 1);
+    assert!(!ct_report.truncated);
+    assert!(!ct_report.phi_redacted);
+    let ct_study_uid = ct_report.matches[0]
+        .study_instance_uid
+        .clone()
+        .expect("StudyInstanceUID present");
+    assert!(ct_report.matches[0].patient_id.is_some());
+
+    // 2. STUDY query across all studies with --redact-phi and --limit 1
+    let mut all_opts = base_opts(dicom_lance::cli::FindLevel::Study);
+    all_opts.redact_phi = true;
+    all_opts.limit = Some(1);
+    let all_report = dicom_lance::cli::run_find_query(&all_opts).await;
+    assert!(all_report.ok, "expected redacted C-FIND success: {all_report:?}");
+    assert_eq!(all_report.total_matches, 2);
+    assert_eq!(all_report.returned_matches, 1);
+    assert!(all_report.truncated);
+    assert!(all_report.phi_redacted);
+    assert!(all_report.matches[0].patient_id.is_none());
+    assert!(all_report.matches[0].patient_name.is_none());
+    assert!(all_report.matches[0].accession_number.is_none());
+
+    // 3. SERIES query scoped to the CT study
+    let mut series_opts = base_opts(dicom_lance::cli::FindLevel::Series);
+    series_opts.study_uid = Some(ct_study_uid);
+    let series_report = dicom_lance::cli::run_find_query(&series_opts).await;
+    assert!(series_report.ok, "expected SERIES C-FIND success: {series_report:?}");
+    assert!(series_report.total_matches >= 1);
+    for m in &series_report.matches {
+        assert!(m.series_instance_uid.is_some());
+        assert!(m.modality.is_some());
+    }
+
+    // 4. PATIENT root query
+    let patient_report =
+        dicom_lance::cli::run_find_query(&base_opts(dicom_lance::cli::FindLevel::Patient)).await;
+    assert!(patient_report.ok, "expected PATIENT C-FIND success: {patient_report:?}");
+    assert_eq!(patient_report.total_matches, 2);
+
+    let _ = scp_tx.send(true);
+    let _ = scp_handle.await;
+}

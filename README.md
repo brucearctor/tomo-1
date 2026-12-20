@@ -107,6 +107,7 @@ brew install ./packaging/homebrew/tomo.rb
 # Run offline read-only lakehouse diagnostics, test a DIMSE C-ECHO peer, or push DICOM files (C-STORE / STOW-RS):
 tomo doctor --data-dir ./data --json
 tomo echo 127.0.0.1:11112 --called-ae DICOMLANCE --json
+tomo find 127.0.0.1:11112 --called-ae DICOMLANCE --level study --modality CT --redact-phi --json
 tomo send 127.0.0.1:11112 ./study-dir --called-ae DICOMLANCE --json
 DEID_SALT="<secret>" tomo deid ./study-dir --output ./study-deid --profile retain_longitudinal_dates --json
 
