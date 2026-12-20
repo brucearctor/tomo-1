@@ -161,6 +161,12 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if raw_args.first().map(String::as_str) == Some("query") {
         return run_query_subcommand(&raw_args[1..]).await;
     }
+    if raw_args.first().map(String::as_str) == Some("doctor") {
+        return run_doctor_subcommand(&raw_args[1..]).await;
+    }
+    if raw_args.first().map(String::as_str) == Some("echo") {
+        return run_echo_subcommand(&raw_args[1..]).await;
+    }
 
     for flag in &raw_args {
         match flag.as_str() {
@@ -171,7 +177,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             "-h" | "--help" => {
                 println!(
                     "Tomo (dicom-lance) v{} — Open Medical Imaging Lakehouse\n\n\
-                     USAGE:\n  tomo [OPTIONS]          (or dicom-lance [OPTIONS])\n  tomo query [OPTIONS] <SQL>\n\n\
+                     USAGE:\n  tomo [OPTIONS]          (or dicom-lance [OPTIONS])\n  tomo query [OPTIONS] <SQL>\n  tomo doctor [OPTIONS]\n  tomo echo [OPTIONS] <TARGET>\n\n\
                      OPTIONS:\n  \
                        --host <ADDR>              HTTP bind address (default: 127.0.0.1)\n  \
                        --port <PORT>              HTTP/DICOMweb port (default: 8090)\n  \
@@ -1566,5 +1572,907 @@ mod tests {
         assert!(validate_startup_security_policy(any_v4, false, false, true, false).is_ok());
         assert!(validate_startup_security_policy(lo_v4, false, false, true, true).is_ok());
         assert!(validate_startup_security_policy(lo_v6, false, false, true, true).is_ok());
+    }
+
+    #[tokio::test]
+    async fn doctor_report_verifies_lance_audit_and_detects_tampered_chain_or_bad_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let phantom_dir = tmp.path().join("phantoms");
+        let audit_path = data_dir.join("audit.ndjson");
+
+        let store = DicomLanceStore::new(&data_dir);
+        let files = crate::phantom::generate_phantom_dicom_files(&phantom_dir).unwrap();
+        let raw_files: Vec<bytes::Bytes> = files
+            .iter()
+            .map(|p| bytes::Bytes::from(std::fs::read(p).unwrap()))
+            .collect();
+        let parsed = crate::dicom_ingest::parse_dicom_instances(&raw_files).unwrap();
+        store.ingest(&parsed).await.unwrap();
+
+        let sink = AuditSink::open(&audit_path).unwrap();
+        sink.record("server_start", "ok", None, serde_json::json!({ "port": 8090 }));
+        sink.record("study_ingested", "ok", None, serde_json::json!({ "series": 4 }));
+        drop(sink);
+
+        let peers_path = data_dir.join("gateway_peers.json");
+        let reg = crate::peers::GatewayPeerRegistry::new(
+            std::collections::BTreeMap::new(),
+            Some(peers_path.clone()),
+        )
+        .unwrap();
+        reg.upsert_runtime("PACS_TEST", "10.0.0.10:104").unwrap();
+
+        let saved_sql = crate::sql::SavedSqlStore::new(Some(data_dir.join("saved_sql_queries.json")))
+            .unwrap();
+        saved_sql
+            .create(crate::sql::CreateSavedSqlRequest {
+                name: "Modality counts".to_string(),
+                description: None,
+                sql: "SELECT modality, COUNT(*) FROM dicom_series GROUP BY modality".to_string(),
+            })
+            .unwrap();
+
+        let opts = DoctorOptions {
+            dataset_uri: data_dir.display().to_string(),
+            audit_log_path: Some(audit_path.clone()),
+            spool_dir: None,
+            worklist_path: None,
+            json: true,
+        };
+
+        let report = build_doctor_report(&opts).await;
+        assert!(report.ok, "expected healthy doctor report: {report:?}");
+        assert_eq!(report.lance.status, "ok");
+        assert_eq!(report.lance.series_rows, 4);
+        assert_eq!(report.lance.frames_rows, 128);
+        assert_eq!(report.audit_chain.status, "ok");
+        assert!(report.audit_chain.chain_valid);
+        assert_eq!(report.audit_chain.total_entries, 2);
+        assert_eq!(report.runtime_state.gateway_peers_status, "ok");
+        assert_eq!(report.runtime_state.gateway_peers_count, 1);
+        assert_eq!(report.runtime_state.saved_sql_status, "ok");
+        assert_eq!(report.runtime_state.saved_sql_count, 1);
+
+        // Tamper with audit log -> doctor must fail
+        let orig_audit = std::fs::read_to_string(&audit_path).unwrap();
+        let tampered = orig_audit.replacen("8090", "9999", 1);
+        std::fs::write(&audit_path, &tampered).unwrap();
+        let bad_audit = build_doctor_report(&opts).await;
+        assert!(!bad_audit.ok);
+        assert_eq!(bad_audit.audit_chain.status, "error");
+        assert!(!bad_audit.audit_chain.chain_valid);
+
+        // Restore audit log and corrupt gateway_peers.json -> doctor must fail
+        std::fs::write(&audit_path, &orig_audit).unwrap();
+        std::fs::write(&peers_path, "{ not valid json").unwrap();
+        let bad_peers = build_doctor_report(&opts).await;
+        assert!(!bad_peers.ok);
+        assert_eq!(bad_peers.audit_chain.status, "ok");
+        assert_eq!(bad_peers.runtime_state.gateway_peers_status, "error");
+    }
+}
+
+/// Lists optional Cargo features compiled into this binary.
+pub fn compiled_cargo_features() -> Vec<String> {
+    let mut out = Vec::new();
+    if cfg!(feature = "cloud-s3") {
+        out.push("cloud-s3".to_string());
+    }
+    if cfg!(feature = "cloud-gcs") {
+        out.push("cloud-gcs".to_string());
+    }
+    if cfg!(feature = "cloud-azure") {
+        out.push("cloud-azure".to_string());
+    }
+    if cfg!(feature = "onnx") {
+        out.push("onnx".to_string());
+    }
+    if cfg!(feature = "otlp") {
+        out.push("otlp".to_string());
+    }
+    if cfg!(feature = "codec-jpegls") {
+        out.push("codec-jpegls".to_string());
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+pub struct DoctorOptions {
+    pub dataset_uri: String,
+    pub audit_log_path: Option<PathBuf>,
+    pub spool_dir: Option<PathBuf>,
+    pub worklist_path: Option<PathBuf>,
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DoctorLanceSummary {
+    pub status: String,
+    pub series_rows: u64,
+    pub frames_rows: u64,
+    pub series_version: Option<u64>,
+    pub frames_version: Option<u64>,
+    pub storage_version: Option<String>,
+    pub blob_v2_kind: Option<String>,
+    pub stale_series_embeddings: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DoctorAuditSummary {
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub total_entries: usize,
+    pub chain_valid: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DoctorRuntimeStateSummary {
+    pub gateway_peers_status: String,
+    pub gateway_peers_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_peers_error: Option<String>,
+    pub saved_sql_status: String,
+    pub saved_sql_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_sql_error: Option<String>,
+    pub worklist_status: String,
+    pub worklist_open_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worklist_error: Option<String>,
+    pub spool_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spool_dir: Option<String>,
+    pub spool_wal_exists: bool,
+    pub spool_wal_bytes: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DoctorReport {
+    pub ok: bool,
+    pub version: String,
+    pub compiled_features: Vec<String>,
+    pub cpu_threads: usize,
+    pub dataset_uri: String,
+    pub lance: DoctorLanceSummary,
+    pub audit_chain: DoctorAuditSummary,
+    pub runtime_state: DoctorRuntimeStateSummary,
+}
+
+fn print_doctor_usage() {
+    println!(
+        "Tomo (dicom-lance) v{} — Read-Only Offline Lakehouse Diagnostics\n\n\
+         USAGE:\n  tomo doctor [OPTIONS]\n\n\
+         OPTIONS:\n  \
+           --dataset-uri <URI>        Local path or s3:// / gs:// / az:// Lance URI (default: ./data)\n  \
+           --data-dir <PATH>          Alias for --dataset-uri\n  \
+           --audit-log <PATH>         Audit NDJSON log path to verify (default: <data-dir>/audit.ndjson if present)\n  \
+           --spool-dir <PATH>         WAL study spooler directory to inspect (default: <data-dir>/spool if present)\n  \
+           --worklist-path <PATH>     UPS-RS worklist JSON path (default: <data-dir>/ups_worklist.json if present)\n  \
+           --json                     Emit structured JSON report\n  \
+           -h, --help                 Print help and exit",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+pub async fn build_doctor_report(opts: &DoctorOptions) -> DoctorReport {
+    let (storage_scheme, storage_options) = build_storage_options_from_env();
+    let resolved_uri = translate_storage_uri(&opts.dataset_uri, &storage_scheme);
+    let cpu_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+
+    let mut ok = true;
+    let store_opt = match DicomLanceStore::from_uri(&resolved_uri) {
+        Ok(st) => Some(st.with_storage_options(storage_options)),
+        Err(err) => {
+            return DoctorReport {
+                ok: false,
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                compiled_features: compiled_cargo_features(),
+                cpu_threads,
+                dataset_uri: resolved_uri,
+                lance: DoctorLanceSummary {
+                    status: "error".to_string(),
+                    series_rows: 0,
+                    frames_rows: 0,
+                    series_version: None,
+                    frames_version: None,
+                    storage_version: None,
+                    blob_v2_kind: None,
+                    stale_series_embeddings: 0,
+                    error: Some(err.to_string()),
+                },
+                audit_chain: DoctorAuditSummary {
+                    status: "not_configured".to_string(),
+                    path: opts.audit_log_path.as_ref().map(|p| p.display().to_string()),
+                    total_entries: 0,
+                    chain_valid: true,
+                    error: None,
+                },
+                runtime_state: DoctorRuntimeStateSummary {
+                    gateway_peers_status: "not_present".to_string(),
+                    gateway_peers_count: 0,
+                    gateway_peers_error: None,
+                    saved_sql_status: "not_present".to_string(),
+                    saved_sql_count: 0,
+                    saved_sql_error: None,
+                    worklist_status: "not_present".to_string(),
+                    worklist_open_count: 0,
+                    worklist_error: None,
+                    spool_status: "not_present".to_string(),
+                    spool_dir: opts.spool_dir.as_ref().map(|p| p.display().to_string()),
+                    spool_wal_exists: false,
+                    spool_wal_bytes: 0,
+                },
+            };
+        }
+    };
+    let store = store_opt.expect("store resolved");
+    let local_root = store.local_root_dir().map(Path::to_path_buf);
+
+    // Strictly read-only Lance inspection: never create missing local directories.
+    let lance = if let Some(ref root) = local_root {
+        let has_lance_dir = root.join("lance").exists();
+        if !has_lance_dir {
+            DoctorLanceSummary {
+                status: "empty".to_string(),
+                series_rows: 0,
+                frames_rows: 0,
+                series_version: None,
+                frames_version: None,
+                storage_version: None,
+                blob_v2_kind: None,
+                stale_series_embeddings: 0,
+                error: None,
+            }
+        } else {
+            match store.get_stats().await {
+                Ok(stats) => {
+                    let exists = stats.series_dataset.exists || stats.frames_dataset.exists;
+                    DoctorLanceSummary {
+                        status: if exists { "ok" } else { "empty" }.to_string(),
+                        series_rows: stats.series_dataset.row_count as u64,
+                        frames_rows: stats.frames_dataset.row_count as u64,
+                        series_version: stats
+                            .series_dataset
+                            .exists
+                            .then_some(stats.series_dataset.version),
+                        frames_version: stats
+                            .frames_dataset
+                            .exists
+                            .then_some(stats.frames_dataset.version),
+                        storage_version: stats
+                            .frames_dataset
+                            .exists
+                            .then(|| stats.frames_dataset.storage_version.clone()),
+                        blob_v2_kind: stats.blob_v2_kind_sample,
+                        stale_series_embeddings: stats.embedding_provenance.stale_series_count,
+                        error: None,
+                    }
+                }
+                Err(err) => {
+                    ok = false;
+                    DoctorLanceSummary {
+                        status: "error".to_string(),
+                        series_rows: 0,
+                        frames_rows: 0,
+                        series_version: None,
+                        frames_version: None,
+                        storage_version: None,
+                        blob_v2_kind: None,
+                        stale_series_embeddings: 0,
+                        error: Some(err.to_string()),
+                    }
+                }
+            }
+        }
+    } else {
+        match store.get_stats().await {
+            Ok(stats) => {
+                let exists = stats.series_dataset.exists || stats.frames_dataset.exists;
+                DoctorLanceSummary {
+                    status: if exists { "ok" } else { "empty" }.to_string(),
+                    series_rows: stats.series_dataset.row_count as u64,
+                    frames_rows: stats.frames_dataset.row_count as u64,
+                    series_version: stats
+                        .series_dataset
+                        .exists
+                        .then_some(stats.series_dataset.version),
+                    frames_version: stats
+                        .frames_dataset
+                        .exists
+                        .then_some(stats.frames_dataset.version),
+                    storage_version: stats
+                        .frames_dataset
+                        .exists
+                        .then(|| stats.frames_dataset.storage_version.clone()),
+                    blob_v2_kind: stats.blob_v2_kind_sample,
+                    stale_series_embeddings: stats.embedding_provenance.stale_series_count,
+                    error: None,
+                }
+            }
+            Err(err) => {
+                ok = false;
+                DoctorLanceSummary {
+                    status: "error".to_string(),
+                    series_rows: 0,
+                    frames_rows: 0,
+                    series_version: None,
+                    frames_version: None,
+                    storage_version: None,
+                    blob_v2_kind: None,
+                    stale_series_embeddings: 0,
+                    error: Some(err.to_string()),
+                }
+            }
+        }
+    };
+
+    // Audit chain check (strictly read-only)
+    let audit_candidate = opts
+        .audit_log_path
+        .clone()
+        .or_else(|| local_root.as_ref().map(|r| r.join("audit.ndjson")));
+    let audit_chain = match audit_candidate {
+        Some(path) if path.exists() => match crate::audit::verify_audit_file(&path) {
+            Ok(total_entries) => DoctorAuditSummary {
+                status: "ok".to_string(),
+                path: Some(path.display().to_string()),
+                total_entries,
+                chain_valid: true,
+                error: None,
+            },
+            Err(err) => {
+                ok = false;
+                DoctorAuditSummary {
+                    status: "error".to_string(),
+                    path: Some(path.display().to_string()),
+                    total_entries: 0,
+                    chain_valid: false,
+                    error: Some(err),
+                }
+            }
+        },
+        Some(path) => DoctorAuditSummary {
+            status: "not_configured".to_string(),
+            path: opts
+                .audit_log_path
+                .as_ref()
+                .map(|_| path.display().to_string()),
+            total_entries: 0,
+            chain_valid: true,
+            error: None,
+        },
+        None => DoctorAuditSummary {
+            status: "not_configured".to_string(),
+            path: None,
+            total_entries: 0,
+            chain_valid: true,
+            error: None,
+        },
+    };
+
+    // Runtime state JSON stores & spool dir (strictly read-only)
+    let (gateway_peers_status, gateway_peers_count, gateway_peers_error) = match local_root
+        .as_ref()
+        .map(|r| r.join("gateway_peers.json"))
+    {
+        Some(p) if p.exists() => match crate::peers::GatewayPeerRegistry::new(
+            std::collections::BTreeMap::new(),
+            Some(p),
+        ) {
+            Ok(reg) => ("ok".to_string(), reg.list_ae_titles().len(), None),
+            Err(err) => {
+                ok = false;
+                ("error".to_string(), 0, Some(err.to_string()))
+            }
+        },
+        _ => ("not_present".to_string(), 0, None),
+    };
+
+    let (saved_sql_status, saved_sql_count, saved_sql_error) = match local_root
+        .as_ref()
+        .map(|r| r.join("saved_sql_queries.json"))
+    {
+        Some(p) if p.exists() => match crate::sql::SavedSqlStore::new(Some(p)) {
+            Ok(st) => ("ok".to_string(), st.list().len(), None),
+            Err(err) => {
+                ok = false;
+                ("error".to_string(), 0, Some(err.to_string()))
+            }
+        },
+        _ => ("not_present".to_string(), 0, None),
+    };
+
+    let worklist_candidate = opts
+        .worklist_path
+        .clone()
+        .or_else(|| local_root.as_ref().map(|r| r.join("ups_worklist.json")));
+    let (worklist_status, worklist_open_count, worklist_error) = match worklist_candidate {
+        Some(p) if p.exists() => match crate::ups::UpsWorklist::new(
+            Some(p),
+            false,
+            "AI_TRIAGE".to_string(),
+            Arc::new(AppMetrics::new()),
+        ) {
+            Ok(wl) => ("ok".to_string(), wl.open_count(), None),
+            Err(err) => {
+                ok = false;
+                ("error".to_string(), 0, Some(err.to_string()))
+            }
+        },
+        _ => ("not_present".to_string(), 0, None),
+    };
+
+    let spool_candidate = opts
+        .spool_dir
+        .clone()
+        .or_else(|| local_root.as_ref().map(|r| r.join("spool")));
+    let (spool_status, spool_dir_out, spool_wal_exists, spool_wal_bytes) = match spool_candidate {
+        Some(dir) if dir.exists() => {
+            let wal = dir.join("wal.ndjson");
+            let (wal_exists, wal_bytes) = match std::fs::metadata(&wal) {
+                Ok(meta) => (true, meta.len()),
+                Err(_) => (false, 0),
+            };
+            (
+                "ok".to_string(),
+                Some(dir.display().to_string()),
+                wal_exists,
+                wal_bytes,
+            )
+        }
+        Some(dir) => (
+            "not_present".to_string(),
+            opts.spool_dir.as_ref().map(|_| dir.display().to_string()),
+            false,
+            0,
+        ),
+        None => ("not_present".to_string(), None, false, 0),
+    };
+
+    DoctorReport {
+        ok,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        compiled_features: compiled_cargo_features(),
+        cpu_threads,
+        dataset_uri: resolved_uri,
+        lance,
+        audit_chain,
+        runtime_state: DoctorRuntimeStateSummary {
+            gateway_peers_status,
+            gateway_peers_count,
+            gateway_peers_error,
+            saved_sql_status,
+            saved_sql_count,
+            saved_sql_error,
+            worklist_status,
+            worklist_open_count,
+            worklist_error,
+            spool_status,
+            spool_dir: spool_dir_out,
+            spool_wal_exists,
+            spool_wal_bytes,
+        },
+    }
+}
+
+async fn run_doctor_subcommand(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut opts = DoctorOptions {
+        dataset_uri: default_dataset_uri(),
+        audit_log_path: std::env::var("AUDIT_LOG_PATH")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from),
+        spool_dir: std::env::var("SPOOL_DIR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from),
+        worklist_path: std::env::var("WORKLIST_PATH")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from),
+        json: false,
+    };
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_doctor_usage();
+                return Ok(());
+            }
+            "--data-dir" | "--dataset-uri" => {
+                i += 1;
+                opts.dataset_uri = args
+                    .get(i)
+                    .ok_or("missing value after --data-dir / --dataset-uri")?
+                    .clone();
+            }
+            "--audit-log" => {
+                i += 1;
+                opts.audit_log_path = Some(PathBuf::from(
+                    args.get(i).ok_or("missing value after --audit-log")?,
+                ));
+            }
+            "--spool-dir" => {
+                i += 1;
+                opts.spool_dir = Some(PathBuf::from(
+                    args.get(i).ok_or("missing value after --spool-dir")?,
+                ));
+            }
+            "--worklist-path" => {
+                i += 1;
+                opts.worklist_path = Some(PathBuf::from(
+                    args.get(i).ok_or("missing value after --worklist-path")?,
+                ));
+            }
+            "--json" => {
+                opts.json = true;
+            }
+            other => {
+                return Err(format!("unknown doctor option: {other}").into());
+            }
+        }
+        i += 1;
+    }
+
+    let report = build_doctor_report(&opts).await;
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Tomo Doctor v{} ({} CPU threads, features: {})",
+            report.version,
+            report.cpu_threads,
+            if report.compiled_features.is_empty() {
+                "default".to_string()
+            } else {
+                report.compiled_features.join(",")
+            }
+        );
+        println!("  status:         {}", if report.ok { "OK" } else { "ERROR" });
+        println!("  dataset_uri:    {}", report.dataset_uri);
+        println!(
+            "  lance:          {} (series={} frames={} storage={} blob={})",
+            report.lance.status,
+            report.lance.series_rows,
+            report.lance.frames_rows,
+            report.lance.storage_version.as_deref().unwrap_or("-"),
+            report.lance.blob_v2_kind.as_deref().unwrap_or("-")
+        );
+        if let Some(err) = &report.lance.error {
+            println!("    error: {err}");
+        }
+        println!(
+            "  audit_chain:    {} (entries={} valid={})",
+            report.audit_chain.status,
+            report.audit_chain.total_entries,
+            report.audit_chain.chain_valid
+        );
+        if let Some(err) = &report.audit_chain.error {
+            println!("    error: {err}");
+        }
+        println!(
+            "  gateway_peers:  {} (count={})",
+            report.runtime_state.gateway_peers_status, report.runtime_state.gateway_peers_count
+        );
+        if let Some(err) = &report.runtime_state.gateway_peers_error {
+            println!("    error: {err}");
+        }
+        println!(
+            "  saved_sql:      {} (count={})",
+            report.runtime_state.saved_sql_status, report.runtime_state.saved_sql_count
+        );
+        if let Some(err) = &report.runtime_state.saved_sql_error {
+            println!("    error: {err}");
+        }
+        println!(
+            "  ups_worklist:   {} (open={})",
+            report.runtime_state.worklist_status, report.runtime_state.worklist_open_count
+        );
+        if let Some(err) = &report.runtime_state.worklist_error {
+            println!("    error: {err}");
+        }
+        println!(
+            "  spool:          {} (wal_exists={} wal_bytes={})",
+            report.runtime_state.spool_status,
+            report.runtime_state.spool_wal_exists,
+            report.runtime_state.spool_wal_bytes
+        );
+    }
+
+    if report.ok {
+        Ok(())
+    } else {
+        Err("tomo doctor detected one or more unhealthy checks".into())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EchoOptions {
+    pub target: String,
+    pub calling_ae: String,
+    pub called_ae: String,
+    pub ca_cert_path: Option<PathBuf>,
+    pub client_cert_path: Option<PathBuf>,
+    pub client_key_path: Option<PathBuf>,
+    pub timeout_secs: u64,
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct EchoReport {
+    pub ok: bool,
+    pub target: String,
+    pub calling_ae: String,
+    pub called_ae: String,
+    pub tls_enabled: bool,
+    pub latency_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimse_status: Option<u16>,
+    pub detail: String,
+}
+
+fn print_echo_usage() {
+    println!(
+        "Tomo (dicom-lance) v{} — Pure-Rust DICOM C-ECHO Verification Utility\n\n\
+         USAGE:\n  tomo echo [OPTIONS] <TARGET>\n\n\
+         ARGS:\n  \
+           <TARGET>                   host:port or tls://host:port[?sni=hostname]\n\n\
+         OPTIONS:\n  \
+           --calling-ae <AE>          Local calling AE title (default: TOMO_ECHO)\n  \
+           --called-ae <AE>           Remote called AE title (default: DICOMLANCE)\n  \
+           --ca-cert <PATH>           PEM CA bundle for DIMSE TLS / mTLS\n  \
+           --client-cert <PATH>       PEM client certificate for mTLS\n  \
+           --client-key <PATH>        PEM client private key for mTLS\n  \
+           --timeout-secs <SECS>      Probe timeout in seconds, 1..=60 (default: 5)\n  \
+           --json                     Emit structured JSON report\n  \
+           -h, --help                 Print help and exit",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+pub async fn run_echo_probe(opts: &EchoOptions) -> EchoReport {
+    let started = std::time::Instant::now();
+    let calling_ae = match validate_ae_title(&opts.calling_ae) {
+        Ok(ae) => ae,
+        Err(err) => {
+            return EchoReport {
+                ok: false,
+                target: opts.target.clone(),
+                calling_ae: opts.calling_ae.clone(),
+                called_ae: opts.called_ae.clone(),
+                tls_enabled: opts.target.to_ascii_lowercase().starts_with("tls://"),
+                latency_ms: started.elapsed().as_millis() as u64,
+                dimse_status: None,
+                detail: format!("invalid calling AE title: {err}"),
+            };
+        }
+    };
+    let called_ae = match validate_ae_title(&opts.called_ae) {
+        Ok(ae) => ae,
+        Err(err) => {
+            return EchoReport {
+                ok: false,
+                target: opts.target.clone(),
+                calling_ae,
+                called_ae: opts.called_ae.clone(),
+                tls_enabled: opts.target.to_ascii_lowercase().starts_with("tls://"),
+                latency_ms: started.elapsed().as_millis() as u64,
+                dimse_status: None,
+                detail: format!("invalid called AE title: {err}"),
+            };
+        }
+    };
+    let parsed = match crate::dimse::parse_move_destination_uri(&opts.target) {
+        Ok(p) => p,
+        Err(err) => {
+            return EchoReport {
+                ok: false,
+                target: opts.target.clone(),
+                calling_ae,
+                called_ae,
+                tls_enabled: opts.target.to_ascii_lowercase().starts_with("tls://"),
+                latency_ms: started.elapsed().as_millis() as u64,
+                dimse_status: None,
+                detail: format!("invalid DIMSE target: {err}"),
+            };
+        }
+    };
+    let outbound_tls = match (
+        opts.ca_cert_path.clone(),
+        opts.client_cert_path.clone(),
+        opts.client_key_path.clone(),
+    ) {
+        (Some(ca_cert_path), client_cert_path, client_key_path) => Some(DimseOutboundTlsConfig {
+            ca_cert_path,
+            client_cert_path,
+            client_key_path,
+        }),
+        (None, Some(_), _) | (None, _, Some(_)) => {
+            return EchoReport {
+                ok: false,
+                target: opts.target.trim().to_string(),
+                calling_ae,
+                called_ae,
+                tls_enabled: parsed.use_tls,
+                latency_ms: started.elapsed().as_millis() as u64,
+                dimse_status: None,
+                detail: "--client-cert and --client-key require --ca-cert".to_string(),
+            };
+        }
+        (None, None, None) => None,
+    };
+
+    let timeout = std::time::Duration::from_secs(opts.timeout_secs.clamp(1, 60));
+    let (ok, dimse_status, detail) =
+        match tokio::time::timeout(timeout, tokio::net::lookup_host(parsed.address.as_str())).await
+        {
+            Ok(Ok(mut addrs)) => {
+                if let Some(addr) = addrs.next() {
+                    match tokio::time::timeout(
+                        timeout,
+                        crate::dimse::send_c_echo_to_resolved_target(
+                            addr,
+                            &parsed,
+                            &calling_ae,
+                            &called_ae,
+                            outbound_tls.as_ref(),
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok(status)) => {
+                            let is_ok = status == crate::dimse::DIMSE_STATUS_SUCCESS;
+                            let msg = if is_ok {
+                                format!("C-ECHO success (0x{status:04X})")
+                            } else {
+                                format!("C-ECHO returned status 0x{status:04X}")
+                            };
+                            (is_ok, Some(status), msg)
+                        }
+                        Ok(Err(err)) => (false, None, format!("C-ECHO failed: {err}")),
+                        Err(_) => (
+                            false,
+                            None,
+                            format!("C-ECHO timed out after {}s", timeout.as_secs()),
+                        ),
+                    }
+                } else {
+                    (
+                        false,
+                        None,
+                        format!("no socket addresses resolved for {}", parsed.address),
+                    )
+                }
+            }
+            Ok(Err(err)) => (false, None, format!("DNS lookup failed: {err}")),
+            Err(_) => (
+                false,
+                None,
+                format!("DNS lookup timed out after {}s", timeout.as_secs()),
+            ),
+        };
+
+    EchoReport {
+        ok,
+        target: opts.target.trim().to_string(),
+        calling_ae,
+        called_ae,
+        tls_enabled: parsed.use_tls,
+        latency_ms: started.elapsed().as_millis() as u64,
+        dimse_status,
+        detail,
+    }
+}
+
+async fn run_echo_subcommand(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut target: Option<String> = None;
+    let mut opts = EchoOptions {
+        target: String::new(),
+        calling_ae: "TOMO_ECHO".to_string(),
+        called_ae: "DICOMLANCE".to_string(),
+        ca_cert_path: None,
+        client_cert_path: None,
+        client_key_path: None,
+        timeout_secs: 5,
+        json: false,
+    };
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_echo_usage();
+                return Ok(());
+            }
+            "--calling-ae" => {
+                i += 1;
+                opts.calling_ae = args
+                    .get(i)
+                    .ok_or("missing value after --calling-ae")?
+                    .clone();
+            }
+            "--called-ae" => {
+                i += 1;
+                opts.called_ae = args
+                    .get(i)
+                    .ok_or("missing value after --called-ae")?
+                    .clone();
+            }
+            "--ca-cert" => {
+                i += 1;
+                opts.ca_cert_path = Some(PathBuf::from(
+                    args.get(i).ok_or("missing value after --ca-cert")?,
+                ));
+            }
+            "--client-cert" => {
+                i += 1;
+                opts.client_cert_path = Some(PathBuf::from(
+                    args.get(i).ok_or("missing value after --client-cert")?,
+                ));
+            }
+            "--client-key" => {
+                i += 1;
+                opts.client_key_path = Some(PathBuf::from(
+                    args.get(i).ok_or("missing value after --client-key")?,
+                ));
+            }
+            "--timeout-secs" => {
+                i += 1;
+                opts.timeout_secs = args
+                    .get(i)
+                    .ok_or("missing value after --timeout-secs")?
+                    .parse()?;
+            }
+            "--json" => {
+                opts.json = true;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown echo option: {other}").into());
+            }
+            positional => {
+                if target.is_some() {
+                    return Err(
+                        format!("unexpected extra positional argument: {positional}").into(),
+                    );
+                }
+                target = Some(positional.to_string());
+            }
+        }
+        i += 1;
+    }
+
+    let Some(t) = target else {
+        print_echo_usage();
+        return Err("missing <TARGET> (host:port or tls://host:port[?sni=host])".into());
+    };
+    opts.target = t;
+
+    let report = run_echo_probe(&opts).await;
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "C-ECHO {} -> {} ({}) [{}ms]: {}",
+            report.calling_ae,
+            report.called_ae,
+            report.target,
+            report.latency_ms,
+            report.detail
+        );
+    }
+
+    if report.ok {
+        Ok(())
+    } else {
+        Err(report.detail.into())
     }
 }

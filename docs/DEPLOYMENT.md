@@ -174,3 +174,14 @@ docker build -t dicom-lance:0.20.0 .
 ```
 
 The container image provides both `/usr/local/bin/dicom-lance` and `/usr/local/bin/tomo` (symlinked aliases), so either CLI name works seamlessly.
+
+### Offline Diagnostics & DIMSE Connectivity CLI (`tomo doctor`, `tomo echo`)
+
+```bash
+# Strictly read-only inspection of Lance v2.2 datasets, SHA-256 audit hash-chain, spool WAL, and runtime JSON stores
+tomo doctor --data-dir /data --audit-log /data/audit.ndjson --json
+
+# Standalone DICOM C-ECHO verification probe (supports plain TCP, tls://host:port[?sni=...], and mTLS)
+tomo echo 127.0.0.1:11112 --calling-ae TOMO_ECHO --called-ae DICOMLANCE --json
+tomo echo tls://pacs.example.org:2762 --called-ae PACS_ARCHIVE --ca-cert ca.crt --client-cert client.crt --client-key client.key --json
+```

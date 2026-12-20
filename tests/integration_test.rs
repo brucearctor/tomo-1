@@ -12785,3 +12785,77 @@ async fn test_gateway_runtime_peer_registry_crud_persistence_and_routing() {
     let _ = scp_handle.await;
     let _ = stow_handle.await;
 }
+
+#[tokio::test]
+async fn test_cli_doctor_and_echo_subcommands_end_to_end() {
+    let tmp = TempDir::new().unwrap();
+    let empty_dir = tmp.path().join("empty-data");
+    std::fs::create_dir_all(&empty_dir).unwrap();
+
+    // 1. tomo doctor on an empty dir reports ok/empty and creates zero files
+    let doctor_report = dicom_lance::cli::build_doctor_report(&dicom_lance::cli::DoctorOptions {
+        dataset_uri: empty_dir.display().to_string(),
+        audit_log_path: None,
+        spool_dir: None,
+        worklist_path: None,
+        json: true,
+    })
+    .await;
+    assert!(doctor_report.ok);
+    assert_eq!(doctor_report.lance.status, "empty");
+    assert_eq!(std::fs::read_dir(&empty_dir).unwrap().count(), 0);
+
+    // 2. Start local DIMSE SCP and run live tomo echo probe
+    let scp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let scp_addr = scp_listener.local_addr().unwrap();
+    let (scp_tx, scp_rx) = tokio::sync::watch::channel(false);
+    let scp_handle = tokio::spawn(dicom_lance::dimse::serve_dimse_scp_with_shutdown(
+        scp_listener,
+        Arc::new(DicomLanceStore::new(tmp.path().join("scp-lance"))),
+        DimseConfig {
+            ae_title: "ECHO_SCP".to_string(),
+            strict_ae_title: true,
+            ..DimseConfig::default()
+        },
+        Arc::new(AppMetrics::new()),
+        scp_rx,
+    ));
+
+    let ok_echo = dicom_lance::cli::run_echo_probe(&dicom_lance::cli::EchoOptions {
+        target: scp_addr.to_string(),
+        calling_ae: "TOMO_ECHO".to_string(),
+        called_ae: "ECHO_SCP".to_string(),
+        ca_cert_path: None,
+        client_cert_path: None,
+        client_key_path: None,
+        timeout_secs: 5,
+        json: true,
+    })
+    .await;
+    assert!(ok_echo.ok, "expected C-ECHO success: {ok_echo:?}");
+    assert_eq!(ok_echo.dimse_status, Some(0));
+    assert!(!ok_echo.tls_enabled);
+
+    // 3. Probe unreachable port -> ok: false, non-empty detail
+    let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+
+    let fail_echo = dicom_lance::cli::run_echo_probe(&dicom_lance::cli::EchoOptions {
+        target: dead_addr.to_string(),
+        calling_ae: "TOMO_ECHO".to_string(),
+        called_ae: "ECHO_SCP".to_string(),
+        ca_cert_path: None,
+        client_cert_path: None,
+        client_key_path: None,
+        timeout_secs: 2,
+        json: true,
+    })
+    .await;
+    assert!(!fail_echo.ok);
+    assert_eq!(fail_echo.dimse_status, None);
+    assert!(!fail_echo.detail.is_empty());
+
+    let _ = scp_tx.send(true);
+    let _ = scp_handle.await;
+}
