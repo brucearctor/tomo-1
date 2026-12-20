@@ -175,7 +175,7 @@ docker build -t dicom-lance:0.20.0 .
 
 The container image provides both `/usr/local/bin/dicom-lance` and `/usr/local/bin/tomo` (symlinked aliases), so either CLI name works seamlessly.
 
-### Offline Diagnostics & DIMSE Connectivity CLI (`tomo doctor`, `tomo echo`)
+### Offline Diagnostics & DICOM Transfer CLI (`tomo doctor`, `tomo echo`, `tomo send`)
 
 ```bash
 # Strictly read-only inspection of Lance v2.2 datasets, SHA-256 audit hash-chain, spool WAL, and runtime JSON stores
@@ -184,4 +184,9 @@ tomo doctor --data-dir /data --audit-log /data/audit.ndjson --json
 # Standalone DICOM C-ECHO verification probe (supports plain TCP, tls://host:port[?sni=...], and mTLS)
 tomo echo 127.0.0.1:11112 --calling-ae TOMO_ECHO --called-ae DICOMLANCE --json
 tomo echo tls://pacs.example.org:2762 --called-ae PACS_ARCHIVE --ca-cert ca.crt --client-cert client.crt --client-key client.key --json
+
+# Push DICOM Part-10 files or recursive directories over DIMSE C-STORE (TCP/TLS/mTLS) or DICOMweb STOW-RS
+tomo send 127.0.0.1:11112 ./study-dir --calling-ae TOMO_SEND --called-ae DICOMLANCE --batch-size 64 --json
+tomo send tls://pacs.example.org:2762 ./study-dir --called-ae PACS_ARCHIVE --ca-cert ca.crt --client-cert client.crt --client-key client.key --json
+TOMO_BEARER_TOKEN="<token>" tomo send stows://pacs.example.org/dicomweb/studies ./study-dir --batch-size 32 --json
 ```

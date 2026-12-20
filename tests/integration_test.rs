@@ -12859,3 +12859,143 @@ async fn test_cli_doctor_and_echo_subcommands_end_to_end() {
     let _ = scp_tx.send(true);
     let _ = scp_handle.await;
 }
+
+#[tokio::test]
+async fn test_cli_send_subcommand_dimse_and_stow_rs_end_to_end() {
+    let tmp = TempDir::new().unwrap();
+    let phantom_dir = tmp.path().join("phantoms");
+    let generated = generate_phantom_dicom_files(&phantom_dir).unwrap();
+    assert!(generated.len() >= 3);
+
+    // Stage 3 phantom slices inside a nested directory to exercise recursive discovery + batching
+    let send_dir = tmp.path().join("outgoing");
+    let nested_dir = send_dir.join("study-a/series-1");
+    std::fs::create_dir_all(&nested_dir).unwrap();
+    for (idx, src) in generated.iter().take(3).enumerate() {
+        std::fs::copy(src, nested_dir.join(format!("slice-{idx}.dcm"))).unwrap();
+    }
+    std::fs::write(send_dir.join("notes.txt"), b"ignore me").unwrap();
+
+    // 1. DIMSE C-STORE end-to-end (batch_size=2 -> 2 batches)
+    let dimse_store = Arc::new(DicomLanceStore::new(tmp.path().join("dimse-lance")));
+    let scp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let scp_addr = scp_listener.local_addr().unwrap();
+    let (scp_tx, scp_rx) = tokio::sync::watch::channel(false);
+    let scp_handle = tokio::spawn(dicom_lance::dimse::serve_dimse_scp_with_shutdown(
+        scp_listener,
+        Arc::clone(&dimse_store),
+        DimseConfig {
+            ae_title: "SEND_SCP".to_string(),
+            strict_ae_title: true,
+            ..DimseConfig::default()
+        },
+        Arc::new(AppMetrics::new()),
+        scp_rx,
+    ));
+
+    let dimse_report = dicom_lance::cli::run_send_push(&dicom_lance::cli::SendOptions {
+        target: scp_addr.to_string(),
+        paths: vec![send_dir.clone()],
+        calling_ae: "TOMO_SEND".to_string(),
+        called_ae: "SEND_SCP".to_string(),
+        ca_cert_path: None,
+        client_cert_path: None,
+        client_key_path: None,
+        bearer_token: None,
+        batch_size: 2,
+        timeout_secs: 15,
+        json: true,
+    })
+    .await;
+    assert!(dimse_report.ok, "expected DIMSE send success: {dimse_report:?}");
+    assert_eq!(dimse_report.protocol, "dimse");
+    assert_eq!(dimse_report.files_discovered, 3);
+    assert_eq!(dimse_report.files_sent, 3);
+    assert_eq!(dimse_report.files_failed, 0);
+    assert_eq!(dimse_report.batches, 2);
+    assert!(dimse_report.bytes_sent > 0);
+    assert!(!dimse_report.tls_enabled);
+    assert!(dimse_report.dimse_non_zero_statuses.is_empty());
+
+    let dimse_stats = dimse_store.get_stats().await.unwrap();
+    assert_eq!(dimse_stats.frames_dataset.row_count, 3);
+
+    // 2. STOW-RS end-to-end with Bearer token RBAC
+    let stow_store = Arc::new(DicomLanceStore::new(tmp.path().join("stow-lance")));
+    let http_app = build_router_with_config(
+        Arc::clone(&stow_store),
+        None,
+        ServerConfig {
+            annotate_tokens: vec!["send-secret-tok".to_string()],
+            ..ServerConfig::default()
+        },
+    );
+    let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let (http_tx, http_rx) = tokio::sync::oneshot::channel::<()>();
+    let http_handle = tokio::spawn(async move {
+        let _ = axum::serve(http_listener, http_app)
+            .with_graceful_shutdown(async {
+                let _ = http_rx.await;
+            })
+            .await;
+    });
+
+    let stow_url = format!("stow://{http_addr}/dicomweb/studies");
+
+    // Without token -> 401 rejected
+    let unauth_report = dicom_lance::cli::run_send_push(&dicom_lance::cli::SendOptions {
+        target: stow_url.clone(),
+        paths: vec![send_dir.clone()],
+        calling_ae: "TOMO_SEND".to_string(),
+        called_ae: "DICOMLANCE".to_string(),
+        ca_cert_path: None,
+        client_cert_path: None,
+        client_key_path: None,
+        bearer_token: None,
+        batch_size: 2,
+        timeout_secs: 15,
+        json: true,
+    })
+    .await;
+    assert!(!unauth_report.ok);
+    assert_eq!(unauth_report.protocol, "stow-rs");
+    assert_eq!(unauth_report.files_sent, 0);
+
+    // With valid Annotate token -> succeeds across 2 batches and never leaks token
+    let ok_stow_report = dicom_lance::cli::run_send_push(&dicom_lance::cli::SendOptions {
+        target: stow_url,
+        paths: vec![send_dir],
+        calling_ae: "TOMO_SEND".to_string(),
+        called_ae: "DICOMLANCE".to_string(),
+        ca_cert_path: None,
+        client_cert_path: None,
+        client_key_path: None,
+        bearer_token: Some("send-secret-tok".to_string()),
+        batch_size: 2,
+        timeout_secs: 15,
+        json: true,
+    })
+    .await;
+    assert!(
+        ok_stow_report.ok,
+        "expected STOW-RS send success: {ok_stow_report:?}"
+    );
+    assert_eq!(ok_stow_report.protocol, "stow-rs");
+    assert_eq!(ok_stow_report.files_discovered, 3);
+    assert_eq!(ok_stow_report.files_sent, 3);
+    assert_eq!(ok_stow_report.files_failed, 0);
+    assert_eq!(ok_stow_report.batches, 2);
+    assert!(ok_stow_report.bytes_sent > 0);
+    assert_eq!(ok_stow_report.last_http_status, Some(200));
+    let serialized = serde_json::to_string(&ok_stow_report).unwrap();
+    assert!(!serialized.contains("send-secret-tok"));
+
+    let stow_stats = stow_store.get_stats().await.unwrap();
+    assert_eq!(stow_stats.frames_dataset.row_count, 3);
+
+    let _ = scp_tx.send(true);
+    let _ = http_tx.send(());
+    let _ = scp_handle.await;
+    let _ = http_handle.await;
+}

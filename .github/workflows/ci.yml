@@ -306,6 +306,9 @@ jobs:
           curl -sf -X POST -H 'Content-Type: application/json' -d '{"older_than_date":"2027-01-01","exclude_tags":["baseline"],"dry_run":true}' "http://127.0.0.1:18095/api/maintenance/retention" | jq -e '.dry_run == true and .matched_studies == 1 and .protected_by_tags == 1 and .deleted_studies == 0'
           curl -sf -H 'Accept: application/dicom' "http://127.0.0.1:18095/dicomweb/studies/1.2.826.0.1.3680043.10.5432.1001/series/1.2.826.0.1.3680043.10.5432.1001.1/instances/1.2.826.0.1.3680043.10.5432.1001.1.1" -o /tmp/instance.dcm
           test "$(od -An -j128 -N4 -tx1 /tmp/instance.dcm | tr -d ' \n')" = "4449434d"
+          docker cp /tmp/instance.dcm dicom-lance-smoke:/tmp/instance.dcm
+          docker exec dicom-lance-smoke /usr/local/bin/tomo send 127.0.0.1:11112 /tmp/instance.dcm --called-ae DICOMLANCE --json | jq -e '.ok == true and .protocol == "dimse" and .files_sent == 1 and .files_failed == 0 and .batches == 1'
+          docker exec dicom-lance-smoke /usr/local/bin/tomo send stow://127.0.0.1:8090/dicomweb/studies /tmp/instance.dcm --json | jq -e '.ok == true and .protocol == "stow-rs" and .files_sent == 1 and .files_failed == 0 and .batches == 1 and .last_http_status == 200'
           curl -sf "http://127.0.0.1:18095/wado?requestType=WADO&studyUID=1.2.826.0.1.3680043.10.5432.1001&seriesUID=1.2.826.0.1.3680043.10.5432.1001.1&objectUID=1.2.826.0.1.3680043.10.5432.1001.1.1&contentType=application/dicom" -o /tmp/wado-uri.dcm
           test "$(od -An -j128 -N4 -tx1 /tmp/wado-uri.dcm | tr -d ' \n')" = "4449434d"
           curl -sf "http://127.0.0.1:18095/wado?requestType=WADO&studyUID=1.2.826.0.1.3680043.10.5432.1001&seriesUID=1.2.826.0.1.3680043.10.5432.1001.1&objectUID=1.2.826.0.1.3680043.10.5432.1001.1.1&contentType=image/png&windowCenter=-600&windowWidth=1500" -o /tmp/wado-uri.png

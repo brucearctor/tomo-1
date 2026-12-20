@@ -104,9 +104,10 @@ brew install ./packaging/homebrew/tomo.rb
 # Browse interactive self-contained OpenAPI 3.1 API docs at:
 #   http://127.0.0.1:8090/api/docs
 
-# Run offline read-only lakehouse diagnostics or test a remote DIMSE C-ECHO peer (TCP/TLS/mTLS):
+# Run offline read-only lakehouse diagnostics, test a DIMSE C-ECHO peer, or push DICOM files (C-STORE / STOW-RS):
 tomo doctor --data-dir ./data --json
 tomo echo 127.0.0.1:11112 --called-ae DICOMLANCE --json
+tomo send 127.0.0.1:11112 ./study-dir --called-ae DICOMLANCE --json
 
 # Or start HTTP (:8090) + DIMSE SCP (:11112) with persistent storage via Docker Compose
 docker compose up -d
