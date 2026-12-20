@@ -4,6 +4,16 @@ All notable changes to **Tomo (`dicom-lance`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.22.0] - 2026-12-20
+
+### Added
+- **Offline HIPAA / DICOM PS3.15 De-Identification CLI (`tomo deid`) (`src/cli.rs`, `tests/integration_test.rs`, `.github/workflows/ci.yml`, `README.md`, `docs/DEPLOYMENT.md`)**:
+  - Added pure-Rust offline de-identification supporting all 4 PS3.15 profiles (`basic`, `retain_longitudinal_dates`, `retain_safe_private`, `research_custom`), custom JSON `--policy`, fail-closed salt guard (`DEID_SALT` / `--salt` / `--allow-default-salt`), disjoint output-path protection, PHI-free `<output>/<study_uid>/<series_uid>/<sop_uid>.dcm` layout, and `--dry-run --json`.
+- **Pure-Rust DICOM `C-FIND` Query CLI (`tomo find`) (`src/cli.rs`, `tests/integration_test.rs`, `.github/workflows/ci.yml`, `README.md`, `docs/DEPLOYMENT.md`)**:
+  - Added standalone `findscu` replacement supporting `PATIENT` (Patient Root) and `STUDY` / `SERIES` / `IMAGE` (Study Root) queries over plain TCP, `tls://`, and mTLS with `--limit`, `--redact-phi`, and `--json`.
+- **Pure-Rust DICOM `C-GET` Retrieve CLI (`tomo get`) & TLS/Multi-TS `C-GET` SCU (`src/dimse.rs`, `src/cli.rs`, `tests/integration_test.rs`, `.github/workflows/ci.yml`, `README.md`, `docs/DEPLOYMENT.md`)**:
+  - Added `send_c_get_to_destination`, `DEFAULT_C_GET_STORAGE_SOP_CLASSES` (28 clinical & AI SOP classes), `DEFAULT_C_GET_TRANSFER_SYNTAXES` (10 uncompressed & compressed syntaxes), and `tomo get` (`STUDY`, `SERIES`, `IMAGE` auto-inference, required `--study-uid`, PHI-free UID output tree, TCP/TLS/mTLS, `--json`).
+
 ## [0.21.0] - 2026-12-19
 
 ### Added

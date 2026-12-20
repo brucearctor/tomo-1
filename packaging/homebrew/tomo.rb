@@ -1,7 +1,7 @@
 class Tomo < Formula
   desc "Open Medical Imaging Lakehouse powered by Rust and Lance v2.2 (DICOMweb + DIMSE)"
   homepage "https://github.com/opentomo/tomo"
-  version "0.21.0"
+  version "0.22.0"
   license "Apache-2.0"
 
   on_macos do
