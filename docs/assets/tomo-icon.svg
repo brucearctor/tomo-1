@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="tomo-icon-title">
+  <title id="tomo-icon-title">Tomo — Open Medical Imaging Lakehouse Icon</title>
+  <defs>
+    <linearGradient id="bg-grad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#132238" />
+      <stop offset="55%" stop-color="#0b111b" />
+      <stop offset="100%" stop-color="#060a12" />
+    </linearGradient>
+    <radialGradient id="top-glow" cx="50%" cy="22%" r="60%">
+      <stop offset="0%" stop-color="#0ea5e9" stop-opacity="0.24" />
+      <stop offset="60%" stop-color="#0b57d0" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#0b111b" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="rim-grad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#7dd3fc" stop-opacity="0.34" />
+      <stop offset="50%" stop-color="#1e3a5f" stop-opacity="0.32" />
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.18" />
+    </linearGradient>
+    <linearGradient id="gantry-grad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#7dd3fc" />
+      <stop offset="50%" stop-color="#38bdf8" />
+      <stop offset="100%" stop-color="#0b57d0" />
+    </linearGradient>
+    <linearGradient id="slice-bottom-top" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#224570" />
+      <stop offset="100%" stop-color="#142947" />
+    </linearGradient>
+    <linearGradient id="slice-mid-top" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#2563eb" />
+      <stop offset="55%" stop-color="#0b57d0" />
+      <stop offset="100%" stop-color="#0369a1" />
+    </linearGradient>
+    <linearGradient id="slice-top-face" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#bae6fd" />
+      <stop offset="48%" stop-color="#38bdf8" />
+      <stop offset="100%" stop-color="#0ea5e9" />
+    </linearGradient>
+    <filter id="slice-shadow" x="-20%" y="-20%" width="140%" height="150%">
+      <feDropShadow dx="0" dy="10" stdDeviation="10" flood-color="#020617" flood-opacity="0.55" />
+    </filter>
+    <filter id="cyan-glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="6" result="blur" />
+      <feMerge>
+        <feMergeNode in="blur" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Rounded-square container -->
+  <rect x="0" y="0" width="512" height="512" rx="112" fill="url(#bg-grad)" />
+  <rect x="0" y="0" width="512" height="512" rx="112" fill="url(#top-glow)" />
+  <rect x="3" y="3" width="506" height="506" rx="109" fill="none" stroke="url(#rim-grad)" stroke-width="4" />
+
+  <!-- Subtle inner technical ring -->
+  <circle cx="256" cy="256" r="154" fill="none" stroke="#38bdf8" stroke-opacity="0.14" stroke-width="2" stroke-dasharray="6 10" />
+
+  <!-- Outer CT gantry aperture ring (segmented arcs) -->
+  <g fill="none" stroke-linecap="round">
+    <path d="M 103.6 168 A 176 176 0 0 1 408.4 168" stroke="url(#gantry-grad)" stroke-width="14" stroke-opacity="0.92" />
+    <path d="M 408.4 344 A 176 176 0 0 1 103.6 344" stroke="url(#gantry-grad)" stroke-width="14" stroke-opacity="0.55" />
+    <!-- Subtle axial calibration ticks -->
+    <line x1="256" y1="60" x2="256" y2="82" stroke="#7dd3fc" stroke-width="5" stroke-opacity="0.72" />
+    <line x1="256" y1="430" x2="256" y2="452" stroke="#38bdf8" stroke-width="5" stroke-opacity="0.48" />
+    <line x1="60" y1="256" x2="86" y2="256" stroke="#38bdf8" stroke-width="5" stroke-opacity="0.55" />
+    <line x1="426" y1="256" x2="452" y2="256" stroke="#38bdf8" stroke-width="5" stroke-opacity="0.55" />
+  </g>
+
+  <!-- Stacked isometric tomographic slice planes -->
+  <g filter="url(#slice-shadow)">
+    <!-- Bottom slice (slab skirt + top face) -->
+    <path d="M 152 308 L 256 358 L 360 308 L 360 322 Q 358 326 352 329 L 264 371 Q 256 375 248 371 L 160 329 Q 154 326 152 322 Z" fill="#0d1b30" />
+    <path d="M 248 261 Q 256 257 264 261 L 352 303 Q 362 308 352 313 L 264 355 Q 256 359 248 355 L 160 313 Q 150 308 160 303 Z" fill="url(#slice-bottom-top)" stroke="#3b82f6" stroke-opacity="0.55" stroke-width="2.5" />
+
+    <!-- Middle slice (slab skirt + top face) -->
+    <path d="M 152 256 L 256 306 L 360 256 L 360 270 Q 358 274 352 277 L 264 319 Q 256 323 248 319 L 160 277 Q 154 274 152 270 Z" fill="#093680" />
+    <path d="M 248 209 Q 256 205 264 209 L 352 251 Q 362 256 352 261 L 264 303 Q 256 307 248 303 L 160 261 Q 150 256 160 251 Z" fill="url(#slice-mid-top)" stroke="#7dd3fc" stroke-opacity="0.45" stroke-width="2.5" />
+
+    <!-- Top highlighted scan plane (slab skirt + top face) -->
+    <path d="M 152 204 L 256 254 L 360 204 L 360 218 Q 358 222 352 225 L 264 267 Q 256 271 248 267 L 160 225 Q 154 222 152 218 Z" fill="#0284c7" />
+    <path d="M 248 157 Q 256 153 264 157 L 352 199 Q 362 204 352 209 L 264 251 Q 256 255 248 251 L 160 209 Q 150 204 160 199 Z" fill="url(#slice-top-face)" stroke="#e0f2fe" stroke-opacity="0.72" stroke-width="2.5" />
+  </g>
+
+  <!-- Subtle cross-section scan reticle on top slice -->
+  <g transform="translate(256 204)">
+    <ellipse cx="0" cy="0" rx="34" ry="16" fill="none" stroke="#0b111b" stroke-opacity="0.32" stroke-width="3" />
+    <ellipse cx="0" cy="0" rx="18" ry="8.5" fill="#0b111b" fill-opacity="0.88" />
+    <ellipse cx="0" cy="0" rx="7" ry="3.3" fill="#e0f2fe" filter="url(#cyan-glow)" />
+    <line x1="-54" y1="0" x2="-38" y2="0" stroke="#0b111b" stroke-opacity="0.3" stroke-width="2.5" stroke-linecap="round" />
+    <line x1="38" y1="0" x2="54" y2="0" stroke="#0b111b" stroke-opacity="0.3" stroke-width="2.5" stroke-linecap="round" />
+  </g>
+</svg>

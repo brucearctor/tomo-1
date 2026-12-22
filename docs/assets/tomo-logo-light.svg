@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 460 96" width="460" height="96" role="img" aria-labelledby="tomo-logo-light-title">
+  <title id="tomo-logo-light-title">Tomo — Open Medical Imaging Lakehouse</title>
+  <defs>
+    <linearGradient id="bg-l" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#132238" />
+      <stop offset="100%" stop-color="#0b111b" />
+    </linearGradient>
+    <linearGradient id="gantry-l" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#7dd3fc" />
+      <stop offset="100%" stop-color="#0b57d0" />
+    </linearGradient>
+    <linearGradient id="mid-l" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#2563eb" />
+      <stop offset="100%" stop-color="#0369a1" />
+    </linearGradient>
+    <linearGradient id="top-l" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#bae6fd" />
+      <stop offset="55%" stop-color="#38bdf8" />
+      <stop offset="100%" stop-color="#0ea5e9" />
+    </linearGradient>
+  </defs>
+
+  <!-- Icon mark -->
+  <g transform="translate(8 10)">
+    <rect x="0" y="0" width="76" height="76" rx="18" fill="url(#bg-l)" />
+    <rect x="1" y="1" width="74" height="74" rx="17" fill="none" stroke="#38bdf8" stroke-opacity="0.28" stroke-width="1.5" />
+    <g transform="translate(38 38) scale(0.148) translate(-256 -256)">
+      <path d="M 103.6 168 A 176 176 0 0 1 408.4 168" fill="none" stroke="url(#gantry-l)" stroke-width="18" stroke-linecap="round" />
+      <path d="M 408.4 344 A 176 176 0 0 1 103.6 344" fill="none" stroke="url(#gantry-l)" stroke-width="18" stroke-linecap="round" stroke-opacity="0.58" />
+      <path d="M 248 261 Q 256 257 264 261 L 352 303 Q 362 308 352 313 L 264 355 Q 256 359 248 355 L 160 313 Q 150 308 160 303 Z" fill="#1e3a5f" stroke="#3b82f6" stroke-width="4" stroke-opacity="0.7" />
+      <path d="M 248 209 Q 256 205 264 209 L 352 251 Q 362 256 352 261 L 264 303 Q 256 307 248 303 L 160 261 Q 150 256 160 251 Z" fill="url(#mid-l)" stroke="#7dd3fc" stroke-width="4" stroke-opacity="0.5" />
+      <path d="M 248 157 Q 256 153 264 157 L 352 199 Q 362 204 352 209 L 264 251 Q 256 255 248 251 L 160 209 Q 150 204 160 199 Z" fill="url(#top-l)" stroke="#e0f2fe" stroke-width="4" stroke-opacity="0.8" />
+      <ellipse cx="256" cy="204" rx="20" ry="9.5" fill="#0b111b" />
+      <ellipse cx="256" cy="204" rx="8" ry="3.8" fill="#e0f2fe" />
+    </g>
+  </g>
+
+  <!-- Wordmark -->
+  <text x="104" y="54" fill="#0f172a" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="48" font-weight="800" letter-spacing="-0.03em">Tomo</text>
+  <text x="106" y="76" fill="#0b57d0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="12.5" font-weight="700" letter-spacing="0.16em">OPEN MEDICAL IMAGING LAKEHOUSE</text>
+</svg>

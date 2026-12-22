@@ -1,0 +1,507 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#0b111b" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+    <title>Tomo — Open Medical Imaging Lakehouse &amp; Gateway</title>
+    <meta
+      name="description"
+      content="Open Medical Imaging Lakehouse & Gateway powered by Rust, Lance v2.2 Blob V2, DICOMweb/DIMSE/TLS, HL7 FHIR R4, DataFusion SQL, Hybrid BM25 + 768-d Vector Search, and Cornerstone3D v4."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Tomo" />
+    <meta property="og:title" content="Tomo — Open Medical Imaging Lakehouse & Gateway" />
+    <meta
+      property="og:description"
+      content="Rust + Lance v2.2 Blob V2 medical imaging lakehouse with DICOMweb, DIMSE/TLS, HL7 FHIR R4, Hybrid BM25 + Vector search, multi-engine SQL, and Cornerstone3D v4."
+    />
+    <meta property="og:url" content="https://opentomo.github.io/tomo/" />
+    <meta property="og:image" content="https://opentomo.github.io/tomo/assets/tomo-social-preview.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Tomo — Open Medical Imaging Lakehouse & Gateway" />
+    <meta
+      name="twitter:description"
+      content="Rust + Lance v2.2 Blob V2 medical imaging lakehouse with DICOMweb, DIMSE/TLS, HL7 FHIR R4, SQL, and Cornerstone3D v4."
+    />
+    <meta name="twitter:image" content="https://opentomo.github.io/tomo/assets/tomo-social-preview.png" />
+    <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg" />
+    <link rel="apple-touch-icon" sizes="180x180" href="./assets/apple-touch-icon.png" />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
+    <div id="live-status" class="visually-hidden" aria-live="polite"></div>
+
+    <header class="site-header">
+      <div class="container header-inner">
+        <a class="site-brand" href="./">
+          <img src="./assets/favicon.svg" alt="" width="30" height="30" />
+          <span>Tomo</span>
+        </a>
+        <nav class="primary-nav" aria-label="Primary">
+          <ul>
+            <li><a href="#features">Features</a></li>
+            <li><a href="#architecture">Architecture</a></li>
+            <li><a href="#quickstart">Quickstart</a></li>
+            <li><a href="#benchmarks">Benchmarks</a></li>
+            <li><a href="./docs/lakehouse/">Docs</a></li>
+            <li><a href="https://github.com/opentomo/tomo">GitHub</a></li>
+          </ul>
+        </nav>
+      </div>
+    </header>
+
+    <main>
+      <section class="hero">
+        <div class="container">
+          <div class="hero-brand-row">
+            <img class="hero-icon" src="./assets/tomo-icon.svg" alt="" width="72" height="72" />
+          </div>
+          <div class="hero-badge">Apache-2.0 · v0.23.0 · Rust + Lance v2.2</div>
+          <h1 id="main-content" tabindex="-1">Open Medical Imaging Lakehouse &amp; Gateway</h1>
+          <p class="hero-subtitle">
+            Store, search, route, query, and visualize DICOM studies directly on open
+            <strong>Lance v2.2 Blob V2</strong> tables — uniting DICOMweb, DIMSE/TLS, HL7 FHIR R4,
+            Hybrid BM25 + 768-d Vector Search, DataFusion SQL, and a Cornerstone3D v4 clinical
+            workstation in a single CPU-only binary.
+          </p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="#quickstart">Quickstart</a>
+            <a class="btn btn-secondary" href="./docs/lakehouse/">Read the Docs</a>
+            <a class="btn btn-secondary" href="https://github.com/opentomo/tomo">View on GitHub</a>
+          </div>
+          <ul class="pill-list" aria-label="Core stack">
+            <li class="pill">Rust + Axum</li>
+            <li class="pill">Lance v2.2 Blob V2</li>
+            <li class="pill">DICOMweb &amp; DIMSE/TLS</li>
+            <li class="pill">HL7 FHIR R4</li>
+            <li class="pill">DataFusion / DuckDB / Doris</li>
+            <li class="pill">React 19 + Cornerstone3D v4</li>
+          </ul>
+
+          <figure class="preview-figure">
+            <img
+              src="./assets/preview.png"
+              alt="Tomo clinical workstation showing a Chest CT study with a translucent right upper lobe nodule DICOM SEG overlay, HU histogram inspector, cine playback controls, and hybrid search sidebar."
+              width="1920"
+              height="1080"
+            />
+            <figcaption>
+              Tomo clinical workstation — Chest CT with DICOM SEG overlay, HU Histogram, Cine loop,
+              Hanging Protocols, and Hybrid BM25 + 768-d Vector Search powered by Lance Blob V2.
+            </figcaption>
+          </figure>
+        </div>
+      </section>
+
+      <section id="features" class="section">
+        <div class="container">
+          <div class="section-header">
+            <h2>One Open Storage Layer for Clinical Gateways, SQL &amp; AI</h2>
+            <p>
+              Tomo eliminates fragile loose-file PACS silos and ETL pipelines by keeping DICOM
+              metadata, SR reports, cohort tags, embeddings, and packed pixel frames in two
+              versioned Lance v2.2 tables.
+            </p>
+          </div>
+          <div class="card-grid">
+            <article class="card">
+              <span class="card-kicker">STORAGE</span>
+              <h3>Lance v2.2 Blob V2</h3>
+              <p>
+                Separates <code>dicom_series.lance</code> and <code>dicom_frames.lance</code> with
+                out-of-line <code>BlobKind::Packed</code> pixel sidecars, MVCC time-travel, and
+                124×–525× fewer files than flat-file PACS storage.
+              </p>
+            </article>
+            <article class="card">
+              <span class="card-kicker">INTEROP</span>
+              <h3>DICOMweb, DIMSE/TLS &amp; FHIR R4</h3>
+              <p>
+                Full PS3.18 <code>STOW-RS</code>, <code>QIDO-RS</code>, <code>WADO-RS</code>,
+                <code>WADO-URI</code>, and <code>UPS-RS</code> plus native DIMSE/mTLS, durable WAL
+                study spooling, prior-study prefetch, and HL7 FHIR R4 sync.
+              </p>
+            </article>
+            <article class="card">
+              <span class="card-kicker">SEARCH &amp; AI</span>
+              <h3>Hybrid BM25 + 768-d Vector Search</h3>
+              <p>
+                Combines inverted BM25 FTS with cosine KNN via Reciprocal Rank Fusion, image-to-archive
+                visual search, find-similar-slices, NIfTI-1 interop, and pluggable CPU ONNX or
+                OpenAI-compatible embedders.
+              </p>
+            </article>
+            <article class="card">
+              <span class="card-kicker">ANALYTICS</span>
+              <h3>Multi-Engine Lakehouse SQL</h3>
+              <p>
+                Query studies in place with zero pixel blob I/O via embedded Apache DataFusion
+                (<code>tomo query</code> and <code>POST /api/sql</code>), DuckDB, Apache Doris,
+                Polars, Spark, Ray, Parquet, and Arrow IPC.
+              </p>
+            </article>
+            <article class="card">
+              <span class="card-kicker">VIEWER</span>
+              <h3>Cornerstone3D v4 Workstation</h3>
+              <p>
+                2D Stack with Cine loop &amp; HU histogram, 2-Up Compare with 1-click Compare Prior,
+                3D MPR (Composite / MIP / MinIP / Average), Volume 3D rendering, SEG overlays, GSPS,
+                and SQL Explorer with zero browser storage.
+              </p>
+            </article>
+            <article class="card">
+              <span class="card-kicker">SECURITY</span>
+              <h3>Hardened Production Controls</h3>
+              <p>
+                OIDC JWT + tenant isolation, scoped RBAC tokens, configurable PS3.15 de-identification
+                profiles, SHA-256 hash-chained audit logs, signed HMAC webhooks, retention policies,
+                and Prometheus / OTLP telemetry.
+              </p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section id="architecture" class="section">
+        <div class="container">
+          <div class="section-header">
+            <h2>Architecture</h2>
+            <p>
+              Clean single-binary data flow from DICOM ingestion through open columnar storage to
+              clinical viewing and analytical engines — zero GPU required.
+            </p>
+          </div>
+          <ol class="arch-flow">
+            <li class="arch-stage">
+              <div class="arch-step">01 · Ingest</div>
+              <h3>Part-10, STOW-RS &amp; DIMSE</h3>
+              <ul>
+                <li>Upload, directory, <code>STOW-RS</code>, &amp; <code>C-STORE</code> (:11112)</li>
+                <li>Optional DIMSE TLS/mTLS &amp; WAL study spooler</li>
+                <li>PS3.15 de-identification &amp; UID remapping</li>
+                <li>3D normal slice sorting &amp; SR text extraction</li>
+              </ul>
+            </li>
+            <li class="arch-stage">
+              <div class="arch-step">02 · Store</div>
+              <h3>Lance v2.2 Two-Dataset Lakehouse</h3>
+              <ul>
+                <li><code>dicom_series.lance</code>: catalog, tags, BM25 FTS &amp; 768-d vectors</li>
+                <li><code>dicom_frames.lance</code>: geometry &amp; <code>dicom_json_header</code></li>
+                <li>Out-of-line <code>pixel_frame_blob</code> packed sidecars</li>
+                <li>Local POSIX, S3, GCS, Azure &amp; DirectoryNamespace</li>
+              </ul>
+            </li>
+            <li class="arch-stage">
+              <div class="arch-step">03 · Serve</div>
+              <h3>Rust Axum API &amp; Gateway (:8090)</h3>
+              <ul>
+                <li>Cached handles &amp; streaming WADO-RS + HTTP Range</li>
+                <li><code>/api/search</code>, <code>/by-image</code>, <code>/api/sql</code> &amp; SSE events</li>
+                <li><code>/fhir/*</code> ImagingStudy, DiagnosticReport &amp; Task</li>
+                <li>OIDC RBAC, Prometheus <code>/metrics</code> &amp; OpenAPI 3.1</li>
+              </ul>
+            </li>
+            <li class="arch-stage">
+              <div class="arch-step">04 · Consume</div>
+              <h3>Workstation, SQL &amp; ML</h3>
+              <ul>
+                <li>React 19 + Cornerstone3D v4 (RAM-only cache)</li>
+                <li>DataFusion, DuckDB, Apache Doris, Spark &amp; Polars</li>
+                <li>Parquet, Arrow IPC, NIfTI-1 &amp; PKZIP exports</li>
+                <li>Zero-copy PyTorch <code>pylance</code> DataLoader</li>
+              </ul>
+            </li>
+          </ol>
+        </div>
+      </section>
+
+      <section id="quickstart" class="section">
+        <div class="container">
+          <div class="section-header">
+            <h2>Quickstart</h2>
+            <p>
+              Launch Tomo with auto-seeded 3D Chest CT (+ Lung-RADS SR + RUL Nodule SEG) and Brain
+              MRI phantoms in under a minute.
+            </p>
+          </div>
+
+          <div class="tablist" role="tablist" aria-label="Installation methods">
+            <button
+              class="tab-btn"
+              id="tab-docker"
+              role="tab"
+              type="button"
+              aria-selected="true"
+              aria-controls="panel-docker"
+            >
+              Docker
+            </button>
+            <button
+              class="tab-btn"
+              id="tab-homebrew"
+              role="tab"
+              type="button"
+              aria-selected="false"
+              aria-controls="panel-homebrew"
+              tabindex="-1"
+            >
+              Homebrew &amp; CLI
+            </button>
+            <button
+              class="tab-btn"
+              id="tab-cargo"
+              role="tab"
+              type="button"
+              aria-selected="false"
+              aria-controls="panel-cargo"
+              tabindex="-1"
+            >
+              Local Build
+            </button>
+            <button
+              class="tab-btn"
+              id="tab-helm"
+              role="tab"
+              type="button"
+              aria-selected="false"
+              aria-controls="panel-helm"
+              tabindex="-1"
+            >
+              Kubernetes (Helm)
+            </button>
+          </div>
+
+          <div class="tab-panel" id="panel-docker" role="tabpanel" aria-labelledby="tab-docker">
+            <div class="code-wrap">
+              <button class="copy-btn" type="button">Copy</button>
+              <pre><code># Single container (multi-arch linux/amd64 &amp; linux/arm64, CPU-only)
+docker run --rm -p 8090:8090 -e SEED_ON_START=true ghcr.io/opentomo/tomo:latest
+
+# Or start HTTP (:8090) + DIMSE SCP (:11112) with persistent storage
+docker compose up -d</code></pre>
+            </div>
+            <p>
+              Open <code>http://127.0.0.1:8090</code> for the Cornerstone3D workstation and
+              <code>http://127.0.0.1:8090/api/docs</code> for interactive OpenAPI 3.1 docs.
+            </p>
+          </div>
+
+          <div
+            class="tab-panel"
+            id="panel-homebrew"
+            role="tabpanel"
+            aria-labelledby="tab-homebrew"
+            hidden
+          >
+            <div class="code-wrap">
+              <button class="copy-btn" type="button">Copy</button>
+              <pre><code># Prebuilt CLI binary (Linux/macOS x86_64 &amp; arm64, SHA-256 verified)
+curl -fsSL https://raw.githubusercontent.com/opentomo/tomo/main/scripts/install.sh | bash
+
+# Or via Homebrew formula from a local clone
+brew install ./packaging/homebrew/tomo.rb
+
+# Inspect offline lakehouse diagnostics or test a DIMSE C-ECHO peer
+tomo doctor --data-dir ./data --json
+tomo echo 127.0.0.1:11112 --called-ae DICOMLANCE --json</code></pre>
+            </div>
+            <p>
+              Includes offline <code>query</code> (embedded DataFusion SQL), <code>ingest</code>,
+              <code>deid</code>, <code>dump</code>, <code>send</code>, <code>find</code>,
+              <code>get</code>, and <code>export</code> (Parquet / Arrow / NIfTI-1).
+            </p>
+          </div>
+
+          <div
+            class="tab-panel"
+            id="panel-cargo"
+            role="tabpanel"
+            aria-labelledby="tab-cargo"
+            hidden
+          >
+            <div class="code-wrap">
+              <button class="copy-btn" type="button">Copy</button>
+              <pre><code># 1. Build the TypeScript Cornerstone3D frontend
+cd web &amp;&amp; npm install &amp;&amp; npm run build &amp;&amp; cd ..
+
+# 2. Run the Rust server with auto-seeded 3D CT &amp; Brain MRI phantoms
+cargo run --release -- --seed-on-start --port 8090 --data-dir ./data</code></pre>
+            </div>
+            <p>
+              Enable native S3/GCS/Azure object stores with <code>--features cloud-all</code>
+              (requires <code>cmake</code> for <code>aws-lc-rs</code>) or CPU ONNX Runtime with
+              <code>--features onnx</code>.
+            </p>
+          </div>
+
+          <div
+            class="tab-panel"
+            id="panel-helm"
+            role="tabpanel"
+            aria-labelledby="tab-helm"
+            hidden
+          >
+            <div class="code-wrap">
+              <button class="copy-btn" type="button">Copy</button>
+              <pre><code>helm upgrade --install tomo oci://ghcr.io/opentomo/charts/tomo \
+  --version 0.23.0 \
+  --set corsOrigins="https://viewer.example.org" \
+  --set networkPolicy.enabled=true \
+  --set ingress.enabled=true</code></pre>
+            </div>
+            <p>
+              Supports OIDC/JWKS SSO, tenant isolation, DIMSE mTLS, Prometheus
+              <code>ServiceMonitor</code>, and OTLP tracing. See the
+              <a href="./docs/deployment/">Deployment &amp; Operations Guide</a>.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <section id="benchmarks" class="section">
+        <div class="container">
+          <div class="section-header">
+            <h2>Benchmarks</h2>
+            <p>
+              Measured on Apple M2 (8 CPU cores, 24 GiB RAM, local NVMe SSD) with
+              <code>cargo build --release --offline --locked</code> comparing Lance v2.2 Blob V2
+              against a flat-file PACS baseline.
+            </p>
+          </div>
+
+          <div class="table-wrap">
+            <table>
+              <caption>
+                Selected metrics from <code>v0.17.0</code> (10,240 × 128×128 frames &amp; 4,096 ×
+                512×512 diagnostic 2.0 GiB volume)
+              </caption>
+              <thead>
+                <tr>
+                  <th scope="col">Metric</th>
+                  <th scope="col">Tomo (Lance v2.2)</th>
+                  <th scope="col">Comparison / Notes</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>File count (10,240 frames, 128×128)</td>
+                  <td><strong>39 files</strong> (381.81 MiB)</td>
+                  <td><strong>525.1× fewer files</strong> than flat-file PACS (20,480 files)</td>
+                </tr>
+                <tr>
+                  <td>File count (4,096 frames, 512×512, 2.0 GiB)</td>
+                  <td><strong>66 files</strong> (2,072.97 MiB)</td>
+                  <td><strong>124.1× fewer files</strong> than flat-file PACS (8,192 files)</td>
+                </tr>
+                <tr>
+                  <td><code>GET /frames-manifest</code> (256 slices, 512×512)</td>
+                  <td><strong>1.38 ms p50</strong> (588.1 ops/s)</td>
+                  <td><strong>3.20× faster</strong> than flat-file scan (4.41 ms p50)</td>
+                </tr>
+                <tr>
+                  <td>32-Frame Enhanced CT WADO-RS TTFB (16.0 MiB)</td>
+                  <td><strong>2.62 ms p50</strong> (7.26 ms total)</td>
+                  <td><strong>2.23× faster TTFB</strong> than buffered assembly (5.84 ms)</td>
+                </tr>
+                <tr>
+                  <td><code>Find Similar Slices</code> (768-d KNN, 4,096 frames)</td>
+                  <td><strong>3.58 ms p50</strong> (250.7 ops/s)</td>
+                  <td>Built-in <code>IVF_FLAT</code> vector index</td>
+                </tr>
+                <tr>
+                  <td><code>GET /api/export/series?format=csv</code></td>
+                  <td><strong>0.74 ms p50</strong> (1,332.7 ops/s)</td>
+                  <td>Columnar metadata scan (zero pixel blob I/O)</td>
+                </tr>
+                <tr>
+                  <td>Python ML DataLoader (2,048 × 512×512, 1.0 GiB)</td>
+                  <td><strong>1,787 frames/sec</strong> (9 files)</td>
+                  <td><code>pylance</code> <code>take_blobs</code> epoch in 1,145.9 ms</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="table-note">
+            Full methodology, trade-offs, and reproduction commands live in the
+            <a href="./docs/benchmarks/">Benchmarks report</a>.
+          </p>
+        </div>
+      </section>
+
+      <section id="docs" class="section">
+        <div class="container">
+          <div class="section-header">
+            <h2>Documentation</h2>
+            <p>
+              Generated directly from the repository Markdown sources on every push to
+              <code>main</code>.
+            </p>
+          </div>
+          <div class="card-grid">
+            <article class="card">
+              <span class="card-kicker">LAKEHOUSE</span>
+              <h3>Open Lakehouse &amp; SQL Interop</h3>
+              <p>
+                Schemas for <code>dicom_series.lance</code> and <code>dicom_frames.lance</code>,
+                embedded DataFusion SQL, DuckDB, Apache Doris, Parquet, and Arrow IPC.
+              </p>
+              <a class="card-link" href="./docs/lakehouse/">Open Lakehouse Guide →</a>
+            </article>
+            <article class="card">
+              <span class="card-kicker">OPERATIONS</span>
+              <h3>Deployment &amp; Hardening</h3>
+              <p>
+                Docker Compose, Kubernetes manifests, Helm v3 OCI chart, OIDC SSO, DIMSE mTLS,
+                cloud object storage, and compaction runbooks.
+              </p>
+              <a class="card-link" href="./docs/deployment/">Open Deployment Guide →</a>
+            </article>
+            <article class="card">
+              <span class="card-kicker">PERFORMANCE</span>
+              <h3>Benchmarks</h3>
+              <p>
+                Reproducible storage, WADO-RS streaming, vector KNN, hybrid search, and Python ML
+                DataLoader benchmark tables.
+              </p>
+              <a class="card-link" href="./docs/benchmarks/">Open Benchmarks →</a>
+            </article>
+            <article class="card">
+              <span class="card-kicker">SECURITY</span>
+              <h3>Security Policy</h3>
+              <p>
+                Threat model, built-in authentication, CORS allowlists, PS3.15 de-identification,
+                and private vulnerability reporting.
+              </p>
+              <a class="card-link" href="./docs/security/">Open Security Policy →</a>
+            </article>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <div>
+          <strong>Tomo (<code>dicom-lance</code>)</strong> · Apache License 2.0
+          <p class="footer-disclaimer">
+            Research / Non-Diagnostic Use Only: Tomo is an experimental reference implementation. It
+            is not FDA-cleared, CE-marked, or intended for primary clinical diagnosis.
+          </p>
+        </div>
+        <ul class="footer-links">
+          <li><a href="https://github.com/opentomo/tomo">GitHub</a></li>
+          <li><a href="https://github.com/opentomo/tomo/blob/main/CHANGELOG.md">Changelog</a></li>
+          <li><a href="https://github.com/opentomo/tomo/blob/main/CONTRIBUTING.md">Contributing</a></li>
+          <li><a href="https://github.com/opentomo/tomo/blob/main/LICENSE">License</a></li>
+        </ul>
+      </div>
+    </footer>
+
+    <script src="./app.js" defer></script>
+  </body>
+</html>
