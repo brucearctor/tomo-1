@@ -1,7 +1,18 @@
-# Tomo (`dicom-lance`)
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/tomo-logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/tomo-logo-light.svg" />
+    <img alt="Tomo — Open Medical Imaging Lakehouse" src="docs/assets/tomo-logo-light.svg" width="380" />
+  </picture>
 
-[![CI](https://github.com/opentomo/tomo/actions/workflows/ci.yml/badge.svg)](https://github.com/opentomo/tomo/actions/workflows/ci.yml)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+  <h1>Tomo (<code>dicom-lance</code>)</h1>
+
+  <p>
+    <a href="https://github.com/opentomo/tomo/actions/workflows/ci.yml"><img src="https://github.com/opentomo/tomo/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+    <a href="https://opentomo.github.io/tomo/"><img src="https://img.shields.io/badge/Docs-opentomo.github.io%2Ftomo-0b57d0.svg" alt="Website & Docs" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License" /></a>
+  </p>
+</div>
 
 **Tomo — Open Medical Imaging Lakehouse & Gateway** powered by **Rust**, **Lance v2.2 (`Blob V2`)** multimodal storage + Hybrid BM25 & 768-d Vector Search (with acquisition metadata facets for scanner, institution, protocol, kernel, slice thickness, & `CTDIvol`), **DICOMweb (`STOW-RS`, `QIDO-RS`, `WADO-RS`, `WADO-URI`, `UPS-RS`)**, **DICOM GSPS (`PR`) & Secondary Capture (`SC`)**, **HL7 FHIR R4 (`ImagingStudy`, `DiagnosticReport`, `Task`)**, **NIfTI-1 AI Interop**, **Interactive AI Inference Runner**, **Prior-Study Prefetch (`C-FIND`/`C-MOVE`)**, **Durable WAL Study Spooler**, & **DIMSE/TLS**, paired with a pluggable **React 19 + TypeScript + Cornerstone3D v4** 2D Stack (with Cine loop, HU Histogram, Acquisition Inspector & GSPS annotations), 2-Up Compare (with **1-Click Compare Prior**), 3D MPR (Composite / MIP / MinIP / Average + slab thickness), & **3D Volume Rendering (`VOLUME_3D`)** workstation with **Hanging Protocols**, **Worklist**, **Gateway** (live zero-PHI DIMSE/TLS, WAL spooler, durable runtime peer registry, peer `C-ECHO`/STOW-RS probes, & Admin spool flush), **Run AI**, **Save SC**, **Cohort Analytics**, **De-ID Preview**, and **SQL Explorer** *(runs as `tomo` or `dicom-lance` CLI binaries for full backwards compatibility)*.
 

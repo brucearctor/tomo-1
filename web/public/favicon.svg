@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="fav-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#162842" />
+      <stop offset="100%" stop-color="#0b111b" />
+    </linearGradient>
+    <linearGradient id="fav-top" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#bae6fd" />
+      <stop offset="100%" stop-color="#0ea5e9" />
+    </linearGradient>
+  </defs>
+  <rect width="32" height="32" rx="7" fill="url(#fav-bg)" />
+  <rect x="0.75" y="0.75" width="30.5" height="30.5" rx="6.25" fill="none" stroke="#38bdf8" stroke-opacity="0.3" stroke-width="1" />
+  <!-- Bottom slice -->
+  <path d="M16 17.5 L26 22.2 L16 27 L6 22.2 Z" fill="#1e3a5f" stroke="#3b82f6" stroke-width="0.9" stroke-linejoin="round" />
+  <!-- Middle slice -->
+  <path d="M16 11.7 L26 16.4 L16 21.2 L6 16.4 Z" fill="#0b57d0" stroke="#7dd3fc" stroke-opacity="0.55" stroke-width="0.9" stroke-linejoin="round" />
+  <!-- Top slice -->
+  <path d="M16 5.5 L26 10.2 L16 15 L6 10.2 Z" fill="url(#fav-top)" stroke="#e0f2fe" stroke-opacity="0.8" stroke-width="0.8" stroke-linejoin="round" />
+  <ellipse cx="16" cy="10.25" rx="2.4" ry="1.2" fill="#0b111b" />
+</svg>

@@ -1,0 +1,134 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-labelledby="tomo-social-title">
+  <title id="tomo-social-title">Tomo — Open Medical Imaging Lakehouse &amp; Gateway</title>
+  <defs>
+    <linearGradient id="card-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0f172a" />
+      <stop offset="55%" stop-color="#0b111b" />
+      <stop offset="100%" stop-color="#060a12" />
+    </linearGradient>
+    <radialGradient id="orb-cyan" cx="82%" cy="48%" r="46%">
+      <stop offset="0%" stop-color="#0ea5e9" stop-opacity="0.22" />
+      <stop offset="55%" stop-color="#0b57d0" stop-opacity="0.08" />
+      <stop offset="100%" stop-color="#0b111b" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="orb-blue" cx="15%" cy="18%" r="45%">
+      <stop offset="0%" stop-color="#1d4ed8" stop-opacity="0.18" />
+      <stop offset="100%" stop-color="#0b111b" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="accent-line" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38bdf8" />
+      <stop offset="60%" stop-color="#0b57d0" />
+      <stop offset="100%" stop-color="#0b57d0" stop-opacity="0" />
+    </linearGradient>
+    <linearGradient id="sp-icon-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#162842" />
+      <stop offset="100%" stop-color="#080e18" />
+    </linearGradient>
+    <linearGradient id="sp-gantry" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#bae6fd" />
+      <stop offset="55%" stop-color="#38bdf8" />
+      <stop offset="100%" stop-color="#0b57d0" />
+    </linearGradient>
+    <linearGradient id="sp-mid" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#2563eb" />
+      <stop offset="100%" stop-color="#0369a1" />
+    </linearGradient>
+    <linearGradient id="sp-top" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#e0f2fe" />
+      <stop offset="50%" stop-color="#38bdf8" />
+      <stop offset="100%" stop-color="#0ea5e9" />
+    </linearGradient>
+    <pattern id="grid" width="48" height="48" patternUnits="userSpaceOnUse">
+      <path d="M 48 0 L 0 0 0 48" fill="none" stroke="#334155" stroke-opacity="0.22" stroke-width="1" />
+    </pattern>
+  </defs>
+
+  <!-- Base background & atmospheric gradients -->
+  <rect width="1280" height="640" fill="url(#card-bg)" />
+  <rect width="1280" height="640" fill="url(#grid)" />
+  <rect width="1280" height="640" fill="url(#orb-blue)" />
+  <rect width="1280" height="640" fill="url(#orb-cyan)" />
+
+  <!-- Top accent stripe -->
+  <rect x="0" y="0" width="1280" height="5" fill="url(#accent-line)" />
+
+  <!-- Right-side decorative large tomographic gantry & slices -->
+  <g transform="translate(1030 320)">
+    <circle r="290" fill="none" stroke="#38bdf8" stroke-opacity="0.08" stroke-width="1.5" />
+    <circle r="235" fill="none" stroke="#38bdf8" stroke-opacity="0.12" stroke-width="1.5" stroke-dasharray="6 12" />
+    <circle r="180" fill="none" stroke="#38bdf8" stroke-opacity="0.18" stroke-width="2" />
+    <line x1="-260" y1="0" x2="-195" y2="0" stroke="#38bdf8" stroke-opacity="0.22" stroke-width="2" />
+    <line x1="195" y1="0" x2="260" y2="0" stroke="#38bdf8" stroke-opacity="0.22" stroke-width="2" />
+    <line x1="0" y1="-260" x2="0" y2="-195" stroke="#38bdf8" stroke-opacity="0.22" stroke-width="2" />
+    <line x1="0" y1="195" x2="0" y2="260" stroke="#38bdf8" stroke-opacity="0.22" stroke-width="2" />
+
+    <g transform="scale(0.84) translate(-256 -256)">
+      <path d="M 103.6 168 A 176 176 0 0 1 408.4 168" fill="none" stroke="url(#sp-gantry)" stroke-width="14" stroke-linecap="round" stroke-opacity="0.88" />
+      <path d="M 408.4 344 A 176 176 0 0 1 103.6 344" fill="none" stroke="url(#sp-gantry)" stroke-width="14" stroke-linecap="round" stroke-opacity="0.45" />
+      <!-- Bottom slab -->
+      <path d="M 152 308 L 256 358 L 360 308 L 360 322 Q 358 326 352 329 L 264 371 Q 256 375 248 371 L 160 329 Q 154 326 152 322 Z" fill="#0d1b30" />
+      <path d="M 248 261 Q 256 257 264 261 L 352 303 Q 362 308 352 313 L 264 355 Q 256 359 248 355 L 160 313 Q 150 308 160 303 Z" fill="#1e3a5f" stroke="#3b82f6" stroke-width="2.5" stroke-opacity="0.65" />
+      <!-- Middle slab -->
+      <path d="M 152 256 L 256 306 L 360 256 L 360 270 Q 358 274 352 277 L 264 319 Q 256 323 248 319 L 160 277 Q 154 274 152 270 Z" fill="#093680" />
+      <path d="M 248 209 Q 256 205 264 209 L 352 251 Q 362 256 352 261 L 264 303 Q 256 307 248 303 L 160 261 Q 150 256 160 251 Z" fill="url(#sp-mid)" stroke="#7dd3fc" stroke-width="2.5" stroke-opacity="0.52" />
+      <!-- Top slab -->
+      <path d="M 152 204 L 256 254 L 360 204 L 360 218 Q 358 222 352 225 L 264 267 Q 256 271 248 267 L 160 225 Q 154 222 152 218 Z" fill="#0284c7" />
+      <path d="M 248 157 Q 256 153 264 157 L 352 199 Q 362 204 352 209 L 264 251 Q 256 255 248 251 L 160 209 Q 150 204 160 199 Z" fill="url(#sp-top)" stroke="#e0f2fe" stroke-width="2.5" stroke-opacity="0.78" />
+      <ellipse cx="256" cy="204" rx="34" ry="16" fill="none" stroke="#0b111b" stroke-opacity="0.34" stroke-width="3" />
+      <ellipse cx="256" cy="204" rx="18" ry="8.5" fill="#0b111b" fill-opacity="0.9" />
+      <ellipse cx="256" cy="204" rx="7" ry="3.3" fill="#e0f2fe" />
+    </g>
+  </g>
+
+  <!-- Left column content -->
+  <g transform="translate(88 112)">
+    <!-- Small badge icon + wordmark row -->
+    <g transform="translate(0 0)">
+      <rect width="84" height="84" rx="20" fill="url(#sp-icon-bg)" stroke="#38bdf8" stroke-opacity="0.35" stroke-width="2" />
+      <g transform="translate(42 42) scale(0.156) translate(-256 -256)">
+        <path d="M 103.6 168 A 176 176 0 0 1 408.4 168" fill="none" stroke="url(#sp-gantry)" stroke-width="18" stroke-linecap="round" />
+        <path d="M 408.4 344 A 176 176 0 0 1 103.6 344" fill="none" stroke="url(#sp-gantry)" stroke-width="18" stroke-linecap="round" stroke-opacity="0.58" />
+        <path d="M 248 261 Q 256 257 264 261 L 352 303 Q 362 308 352 313 L 264 355 Q 256 359 248 355 L 160 313 Q 150 308 160 303 Z" fill="#1e3a5f" stroke="#60a5fa" stroke-width="4" stroke-opacity="0.72" />
+        <path d="M 248 209 Q 256 205 264 209 L 352 251 Q 362 256 352 261 L 264 303 Q 256 307 248 303 L 160 261 Q 150 256 160 251 Z" fill="url(#sp-mid)" stroke="#7dd3fc" stroke-width="4" stroke-opacity="0.55" />
+        <path d="M 248 157 Q 256 153 264 157 L 352 199 Q 362 204 352 209 L 264 251 Q 256 255 248 251 L 160 209 Q 150 204 160 199 Z" fill="url(#sp-top)" stroke="#e0f2fe" stroke-width="4" stroke-opacity="0.85" />
+        <ellipse cx="256" cy="204" rx="20" ry="9.5" fill="#0b111b" />
+        <ellipse cx="256" cy="204" rx="8" ry="3.8" fill="#e0f2fe" />
+      </g>
+      <text x="108" y="64" fill="#f8fafc" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="72" font-weight="800" letter-spacing="-0.03em">Tomo</text>
+    </g>
+
+    <!-- Main headline -->
+    <text x="2" y="160" fill="#f1f5f9" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="36" font-weight="700" letter-spacing="-0.015em">Open Medical Imaging Lakehouse &amp; Gateway</text>
+
+    <!-- Value prop line -->
+    <text x="2" y="210" fill="#94a3b8" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="21" font-weight="500">Rust · Lance v2.2 Blob V2 · DICOMweb &amp; DIMSE/TLS · DataFusion SQL · Cornerstone3D</text>
+
+    <!-- Feature pills -->
+    <g transform="translate(0 256)" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, sans-serif" font-size="16" font-weight="600">
+      <rect x="0" y="0" width="166" height="40" rx="20" fill="#1e3a5f" fill-opacity="0.72" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="1.5" />
+      <text x="83" y="26" fill="#bae6fd" text-anchor="middle">Hybrid BM25 + KNN</text>
+
+      <rect x="180" y="0" width="184" height="40" rx="20" fill="#1e3a5f" fill-opacity="0.72" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="1.5" />
+      <text x="272" y="26" fill="#bae6fd" text-anchor="middle">DICOMweb &amp; FHIR R4</text>
+
+      <rect x="378" y="0" width="186" height="40" rx="20" fill="#1e3a5f" fill-opacity="0.72" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="1.5" />
+      <text x="471" y="26" fill="#bae6fd" text-anchor="middle">3D MPR &amp; Volume 3D</text>
+
+      <rect x="0" y="54" width="176" height="40" rx="20" fill="#0f2942" fill-opacity="0.82" stroke="#60a5fa" stroke-opacity="0.35" stroke-width="1.5" />
+      <text x="88" y="80" fill="#cbd5e1" text-anchor="middle">Zero-Copy Parquet</text>
+
+      <rect x="190" y="54" width="150" height="40" rx="20" fill="#0f2942" fill-opacity="0.82" stroke="#60a5fa" stroke-opacity="0.35" stroke-width="1.5" />
+      <text x="265" y="80" fill="#cbd5e1" text-anchor="middle">OIDC &amp; PS3.15</text>
+
+      <rect x="354" y="54" width="128" height="40" rx="20" fill="#0f2942" fill-opacity="0.82" stroke="#60a5fa" stroke-opacity="0.35" stroke-width="1.5" />
+      <text x="418" y="80" fill="#cbd5e1" text-anchor="middle">Apache-2.0</text>
+    </g>
+
+    <!-- Bottom repo badge -->
+    <g transform="translate(0 404)">
+      <rect x="0" y="0" width="320" height="42" rx="10" fill="#111927" stroke="#334155" stroke-width="1.5" />
+      <circle cx="24" cy="21" r="5" fill="#38bdf8" />
+      <text x="42" y="27" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="17" font-weight="600">github.com/opentomo/tomo</text>
+    </g>
+  </g>
+</svg>

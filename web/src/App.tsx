@@ -2352,6 +2352,60 @@ export function App() {
     <div className="app-shell">
       <header className="topbar">
         <div className="brand-block">
+          <svg
+            className="brand-mark"
+            aria-hidden="true"
+            viewBox="0 0 32 32"
+            width="24"
+            height="24"
+          >
+            <defs>
+              <linearGradient id="tomo-brand-bg" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stopColor="#162842" />
+                <stop offset="100%" stopColor="#0b111b" />
+              </linearGradient>
+              <linearGradient id="tomo-brand-top" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stopColor="#bae6fd" />
+                <stop offset="100%" stopColor="#0ea5e9" />
+              </linearGradient>
+            </defs>
+            <rect width="32" height="32" rx="7" fill="url(#tomo-brand-bg)" />
+            <rect
+              x="0.75"
+              y="0.75"
+              width="30.5"
+              height="30.5"
+              rx="6.25"
+              fill="none"
+              stroke="#38bdf8"
+              strokeOpacity="0.3"
+              strokeWidth="1"
+            />
+            <path
+              d="M16 17.5 L26 22.2 L16 27 L6 22.2 Z"
+              fill="#1e3a5f"
+              stroke="#3b82f6"
+              strokeWidth="0.9"
+              strokeLinejoin="round"
+            />
+            <path
+              d="M16 11.7 L26 16.4 L16 21.2 L6 16.4 Z"
+              fill="#0b57d0"
+              stroke="#7dd3fc"
+              strokeOpacity="0.55"
+              strokeWidth="0.9"
+              strokeLinejoin="round"
+            />
+            <path
+              d="M16 5.5 L26 10.2 L16 15 L6 10.2 Z"
+              fill="url(#tomo-brand-top)"
+              stroke="#e0f2fe"
+              strokeOpacity="0.8"
+              strokeWidth="0.8"
+              strokeLinejoin="round"
+            />
+            <ellipse cx="16" cy="10.25" rx="2.4" ry="1.2" fill="#0b111b" />
+          </svg>
           <h1 className="brand-title">Tomo · Lance v2.2</h1>
           <div className="telemetry-pills" aria-label="Lance Storage Telemetry">
             <span className="pill">
